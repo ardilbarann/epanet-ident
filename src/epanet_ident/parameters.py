@@ -4,7 +4,8 @@ All physical quantities follow WNTR / EPANET internal SI units:
 - Head and pressure: meters (``m``)
 - Volumetric flow and base demand: cubic meters per second (``m^3/s``)
 - Pipe diameter and length: meters (``m``)
-- Hazen-Williams roughness ``C``: dimensionless (Darcy-Weisbach roughness: ``m``)
+- Hazen-Williams roughness ``C``: dimensionless (Darcy-Weisbach roughness: ``m``;
+  Chezy-Manning ``n``: dimensionless)
 - Emitter coefficient: ``m^3/(s * m^n)`` where ``n`` is the emitter exponent (default ``0.5``)
 """
 
@@ -30,10 +31,20 @@ class ParameterKind(StrEnum):
 
 
 DEFAULT_PARAMETER_UNITS: dict[ParameterKind, str] = {
-    ParameterKind.ROUGHNESS: "H-W C (dimensionless) or D-W roughness (m)",
+    ParameterKind.ROUGHNESS: (
+        "H-W C (dimensionless), D-W roughness (m), or C-M n (dimensionless)"
+    ),
     ParameterKind.DEMAND_MULTIPLIER: "dimensionless (baseline demand multiplier)",
     ParameterKind.EMITTER_COEFF: "m^3/(s*m^0.5)",
-    ParameterKind.VALVE_SETTING: "m (pressure/head) or m^3/s (flow) or dimensionless",
+    ParameterKind.VALVE_SETTING: "m (PRV/PSV/PBV), m^3/s (FCV), or dimensionless (TCV)",
+}
+
+VALVE_TYPE_UNITS: dict[str, str] = {
+    "PRV": "m",
+    "PSV": "m",
+    "PBV": "m",
+    "FCV": "m^3/s",
+    "TCV": "dimensionless (minor loss K)",
 }
 
 
@@ -164,13 +175,31 @@ def roughness_unit_for_model(wn: Any) -> str:
     return f"{headloss} roughness"
 
 
+def valve_unit_for_type(valve_type: str) -> str:
+    """Return explicit SI unit label for a supported scalar EPANET valve type."""
+    vtype = valve_type.strip().upper()
+    if vtype == "GPV":
+        raise ValueError(
+            "GPV valves are controlled by a headloss curve rather than a scalar setting "
+            "and are not supported for ParameterKind.VALVE_SETTING."
+        )
+    return VALVE_TYPE_UNITS.get(vtype, DEFAULT_PARAMETER_UNITS[ParameterKind.VALVE_SETTING])
+
+
 def _default_roughness_bounds(wn: Any) -> tuple[float, float]:
     headloss = str(wn.options.hydraulic.headloss).upper()
     if headloss == "H-W":
         return (20.0, 180.0)
     if headloss == "D-W":
-        return (1e-6, 0.05)
+        return (1e-7, 0.05)
     return (0.005, 0.05)
+
+
+def _format_mm_label(diam_mm: float) -> str:
+    rounded = round(diam_mm)
+    if abs(diam_mm - rounded) < 1e-6:
+        return str(int(rounded))
+    return f"{diam_mm:.6g}"
 
 
 def resolve_nominal_value(wn: Any, group: ParameterGroup) -> float:
@@ -189,7 +218,14 @@ def resolve_nominal_value(wn: Any, group: ParameterGroup) -> float:
             values.append(0.0 if coeff is None else float(coeff))
         return float(np.mean(values))
     if group.kind == ParameterKind.VALVE_SETTING:
-        values = [float(wn.get_link(vid).initial_setting) for vid in group.element_ids]
+        values = []
+        for vid in group.element_ids:
+            link = wn.get_link(vid)
+            if str(getattr(link, "valve_type", "")).upper() == "GPV":
+                raise ValueError(
+                    f"Valve '{vid}' is a GPV (headloss-curve valve) and has no scalar setting."
+                )
+            values.append(float(link.initial_setting))
         return float(np.mean(values))
     raise ValueError(f"Unsupported ParameterKind: {group.kind}")
 
@@ -250,16 +286,20 @@ def roughness_groups_by_diameter(
                     f"Pipe '{pid}' diameter {diam_m} m lies outside diameter_bins {edges}."
                 )
         groups: list[ParameterGroup] = []
+        used_names: set[str] = set()
         for idx, pids in binned.items():
             if not pids:
                 continue
-            low_mm = int(round(edges[idx] * 1000.0))
-            high_mm = int(round(edges[idx + 1] * 1000.0))
+            low_lbl = _format_mm_label(edges[idx] * 1000.0)
+            high_lbl = _format_mm_label(edges[idx + 1] * 1000.0)
+            base_name = f"roughness_{low_lbl}_{high_lbl}mm"
+            name = base_name if base_name not in used_names else f"{base_name}_bin{idx}"
+            used_names.add(name)
             nominal = float(np.mean([float(wn.get_link(pid).roughness) for pid in pids]))
             eff_bounds = _expand_bounds_for_nominal(default_bounds, nominal)
             groups.append(
                 ParameterGroup(
-                    name=f"roughness_{low_mm}_{high_mm}mm",
+                    name=name,
                     kind=ParameterKind.ROUGHNESS,
                     element_ids=tuple(pids),
                     nominal=nominal,
@@ -267,7 +307,7 @@ def roughness_groups_by_diameter(
                     unit=unit,
                     description=(
                         f"Pipe roughness for {len(pids)} pipe(s) with diameter "
-                        f"[{low_mm}, {high_mm}] mm."
+                        f"[{low_lbl}, {high_lbl}] mm."
                     ),
                 )
             )
@@ -282,7 +322,7 @@ def roughness_groups_by_diameter(
     groups = []
     for diam_mm in sorted(buckets):
         pids = buckets[diam_mm]
-        label = f"{int(round(diam_mm))}mm" if abs(diam_mm - round(diam_mm)) < 1e-6 else f"{diam_mm:g}mm"
+        label = f"{_format_mm_label(diam_mm)}mm"
         nominal = float(np.mean([float(wn.get_link(pid).roughness) for pid in pids]))
         eff_bounds = _expand_bounds_for_nominal(default_bounds, nominal)
         groups.append(
@@ -305,9 +345,9 @@ def _expand_bounds_for_nominal(
 ) -> tuple[float, float]:
     low, high = bounds
     if nominal < low:
-        low = max(1e-9, nominal * 0.5) if nominal > 0 else nominal - 1.0
+        low = nominal * 0.5 if nominal > 0.0 else nominal - 1.0
     if nominal > high:
-        high = nominal * 1.5 if nominal > 0 else nominal + 1.0
+        high = nominal * 1.5 if nominal > 0.0 else nominal + 1.0
     return (low, high)
 
 
@@ -394,7 +434,10 @@ def per_element_groups(
 ) -> list[ParameterGroup]:
     """Create one :class:`ParameterGroup` per individual network element.
 
-    Does not mutate ``wn``.
+    Does not mutate ``wn``. For ``VALVE_SETTING``, GPV valves (headloss-curve
+    valves without scalar settings) are automatically excluded when
+    ``element_ids`` is ``None`` and rejected with ``ValueError`` if explicitly
+    requested.
     """
     if kind == ParameterKind.ROUGHNESS:
         ids = sorted(wn.pipe_name_list) if element_ids is None else list(element_ids)
@@ -467,13 +510,29 @@ def per_element_groups(
         return groups
 
     if kind == ParameterKind.VALVE_SETTING:
-        ids = sorted(wn.valve_name_list) if element_ids is None else list(element_ids)
+        if element_ids is None:
+            ids = [
+                vid
+                for vid in sorted(wn.valve_name_list)
+                if str(getattr(wn.get_link(vid), "valve_type", "")).upper() != "GPV"
+            ]
+        else:
+            ids = list(element_ids)
         groups = []
         for vid in ids:
             if vid not in wn.valve_name_list:
                 raise ValueError(f"Valve '{vid}' not found in network.")
-            nom = float(wn.get_link(vid).initial_setting)
-            valve_bounds = bounds
+            valve = wn.get_link(vid)
+            vtype = str(getattr(valve, "valve_type", "")).upper()
+            unit = valve_unit_for_type(vtype)
+            nom = float(valve.initial_setting)
+            if bounds is not None:
+                valve_bounds: tuple[float, float] | None = bounds
+            elif vtype in ("FCV", "TCV", "PBV"):
+                upper = max(abs(nom) * 5.0, 1.0 if vtype == "FCV" else 100.0)
+                valve_bounds = (0.0, upper)
+            else:
+                valve_bounds = None
             eff_scale = scale if scale is not None else (abs(nom) if abs(nom) > 0.0 else 1.0)
             groups.append(
                 ParameterGroup(
@@ -483,8 +542,8 @@ def per_element_groups(
                     nominal=nom,
                     bounds=valve_bounds,
                     scale=eff_scale,
-                    unit=DEFAULT_PARAMETER_UNITS[kind],
-                    description=f"Initial setting of valve {vid}.",
+                    unit=unit,
+                    description=f"Initial setting of {vtype or 'valve'} {vid}.",
                 )
             )
         return groups

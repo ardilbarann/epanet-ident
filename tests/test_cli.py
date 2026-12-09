@@ -106,7 +106,8 @@ def test_cli_diagnose_place_sensors_and_uq(
     assert uq_data["ensemble"]["n_succeeded"] == 12
     assert "conformal_calibration" in uq_data
     assert "coverage_evaluation" in uq_data
-    assert uq_data["coverage_evaluation"]["n_points"] == 13
+    assert uq_data["conformal_calibration"]["n_calibration"] == 12
+    assert uq_data["coverage_evaluation"]["n_points"] == 14
 
 
 def test_cli_demo_with_out_dir_and_formats(

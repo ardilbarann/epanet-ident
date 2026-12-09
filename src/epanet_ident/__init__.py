@@ -13,6 +13,7 @@ from epanet_ident.identifiability import (
 )
 from epanet_ident.parameters import (
     DEFAULT_PARAMETER_UNITS,
+    VALVE_TYPE_UNITS,
     ParameterGroup,
     ParameterKind,
     demand_groups_by_zones,
@@ -22,6 +23,7 @@ from epanet_ident.parameters import (
     roughness_groups_by_diameter,
     roughness_unit_for_model,
     uniform_demand_group,
+    valve_unit_for_type,
 )
 from epanet_ident.sensitivity import (
     DifferenceScheme,
@@ -72,6 +74,7 @@ __all__ = [
     "__version__",
     "DEFAULT_PARAMETER_UNITS",
     "OBSERVATION_UNITS",
+    "VALVE_TYPE_UNITS",
     "CallableForwardModel",
     "ConformalCalibration",
     "CoverageReport",
@@ -118,5 +121,6 @@ __all__ = [
     "roughness_groups_by_diameter",
     "roughness_unit_for_model",
     "uniform_demand_group",
+    "valve_unit_for_type",
     "write_benchmark_inp",
 ]

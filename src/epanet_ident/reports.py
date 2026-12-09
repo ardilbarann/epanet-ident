@@ -40,13 +40,13 @@ def format_identifiability_text(report: IdentifiabilityReport) -> str:
         f"Diagnosis: {report.summary_diagnosis}",
         "",
         "Per-parameter diagnostics (Cramer-Rao lower bounds in physical parameter units):",
-        f"  {'Parameter':<22} {'Nominal':>10} {'delta_msqr':>11} {'CR_std(rel)':>12} {'CR_std(raw)':>12}  Unit",
+        f"  {'Parameter':<22} {'Nominal':>10} {'delta_msqr':>11} {'CR_std(scaled)':>14} {'CR_std(raw)':>12}  Unit",
     ]
     for diag in report.parameter_diagnostics:
         lines.append(
             f"  {diag.name:<22} {_fmt_num(diag.nominal, 3):>10} "
             f"{_fmt_num(diag.msqr_sensitivity, 3):>11} "
-            f"{_fmt_num(diag.cramer_rao_std, 3):>12} "
+            f"{_fmt_num(diag.cramer_rao_std, 3):>14} "
             f"{_fmt_num(diag.cramer_rao_std_raw, 3):>12}  {diag.unit}"
         )
 

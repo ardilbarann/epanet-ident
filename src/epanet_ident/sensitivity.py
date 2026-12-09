@@ -142,6 +142,14 @@ class SensitivityResult:
         )
 
 
+def _eval_point_worker(
+    args: tuple[ForwardModel, NDArray[np.float64]],
+) -> NDArray[np.float64]:
+    """Top-level picklable worker for ProcessPoolExecutor (safe under macOS spawn)."""
+    model, pt = args
+    return model.evaluate(pt)
+
+
 def _normalize_columns(matrix: NDArray[np.float64], zero_tol: float = 1e-15) -> NDArray[np.float64]:
     norms = np.linalg.norm(matrix, axis=0)
     out = np.zeros_like(matrix, dtype=np.float64)
@@ -178,7 +186,6 @@ def _plan_parameter_stencil(
             return ("forward", base_step)
         if avail_pos < base_step and avail_neg >= base_step:
             return ("backward", base_step)
-        # Very tight box: both sides smaller than base_step
         min_side = min(avail_pos, avail_neg)
         if min_side > 0.0:
             return ("central", min_side)
@@ -188,7 +195,6 @@ def _plan_parameter_stencil(
             return ("backward", avail_neg)
         raise ValueError(f"Zero available perturbation room within bounds {bound}.")
 
-    # Forward scheme requested
     if avail_pos >= base_step:
         return ("forward", base_step)
     if avail_neg >= base_step:
@@ -207,10 +213,10 @@ def compute_jacobian(
     scheme: DifferenceScheme | str = DifferenceScheme.CENTRAL,
     scaling: ScalingMode | str = ScalingMode.SEMI_RELATIVE,
     rel_step: float = 1e-3,
-    abs_step: float = 1e-5,
+    abs_step: float = 1e-12,
     bounds: Sequence[tuple[float, float] | None] | None = None,
     n_workers: int = 1,
-    executor: Literal["thread", "process"] = "thread",
+    executor: Literal["process", "thread"] = "process",
     output_floor: float = 1e-12,
 ) -> SensitivityResult:
     """Compute finite-difference sensitivity Jacobian for a forward hydraulic model.
@@ -226,13 +232,15 @@ def compute_jacobian(
         scheme: ``"central"`` (second-order accurate, default) or ``"forward"``.
         scaling: ``"raw"``, ``"semi_relative"`` (default), or ``"relative"``.
         rel_step: Relative perturbation size multiplied by parameter scale.
-        abs_step: Minimum absolute perturbation floor.
+        abs_step: Minimum absolute perturbation floor (default ``1e-12`` so
+            small SI parameters such as Darcy-Weisbach roughness ``~1.5e-6 m``
+            and leak emitters are perturbed accurately).
         bounds: Optional per-parameter ``(low, high)`` bounds overriding
             ``ParameterGroup.bounds``.
-        n_workers: Number of parallel workers for forward evaluations. EPANET
-            2.2 via WNTR is thread-safe and releases the GIL, so
-            ``executor="thread"`` parallelizes cleanly without pickling overhead.
-        executor: ``"thread"`` (default) or ``"process"``.
+        n_workers: Number of parallel workers for forward evaluations.
+        executor: ``"process"`` (default, safe multi-core EPANET parallelism
+            via ``ProcessPoolExecutor``) or ``"thread"`` (serialized per
+            process for EPANET, useful for unpicklable analytical callables).
         output_floor: Minimum denominator magnitude for ``RELATIVE`` scaling.
 
     Returns:
@@ -248,6 +256,8 @@ def compute_jacobian(
         raise ValueError(f"abs_step must be finite and positive, got {abs_step}.")
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}.")
+    if executor not in ("process", "thread"):
+        raise ValueError(f"Unsupported executor '{executor}'; expected 'process' or 'thread'.")
     if output_floor <= 0.0 or not math.isfinite(output_floor):
         raise ValueError(f"output_floor must be finite and positive, got {output_floor}.")
 
@@ -270,7 +280,6 @@ def compute_jacobian(
     else:
         resolved_bounds = [param.bounds for param in params]
 
-    # Resolve parameter scales upfront so misconfigured zero-nominal parameters fail fast.
     if scaling_enum == ScalingMode.RAW:
         param_scales = np.ones(p, dtype=np.float64)
     else:
@@ -282,10 +291,7 @@ def compute_jacobian(
     effective_schemes: list[str] = []
     step_sizes = np.empty(p, dtype=np.float64)
 
-    # Build evaluation queue: index 0 is always baseline theta0.
     eval_points: list[NDArray[np.float64]] = [theta.copy()]
-    # Track which eval_points indices feed each parameter column.
-    # Each entry: (stencil, step, idx_pos_or_none, idx_neg_or_none)
     column_plan: list[tuple[str, float, int | None, int | None]] = []
 
     for j, param in enumerate(params):
@@ -328,14 +334,13 @@ def compute_jacobian(
 
     if n_workers == 1:
         outputs = [model.evaluate(pt) for pt in eval_points]
-    elif executor == "thread":
+    elif executor == "process":
+        work_items = [(model, pt) for pt in eval_points]
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            outputs = list(pool.map(_eval_point_worker, work_items))
+    else:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             outputs = list(pool.map(model.evaluate, eval_points))
-    elif executor == "process":
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            outputs = list(pool.map(model.evaluate, eval_points))
-    else:
-        raise ValueError(f"Unsupported executor '{executor}'; expected 'thread' or 'process'.")
 
     y0 = outputs[0]
     m = int(y0.shape[0])

@@ -50,6 +50,6 @@ jobs:
         run: |
           python -m build --wheel
           python -m venv "${{ runner.temp }}/smoke-venv"
-          "${{ runner.temp }}/smoke-venv/bin/pip" install --no-deps dist/*.whl
-          "${{ runner.temp }}/smoke-venv/bin/pip" install numpy scipy wntr pydantic
-          "${{ runner.temp }}/smoke-venv/bin/epanet-ident" demo --format json > /dev/null
+          "${{ runner.temp }}/smoke-venv/bin/pip" install dist/*.whl
+          "${{ runner.temp }}/smoke-venv/bin/epanet-ident" demo --format json | \
+            "${{ runner.temp }}/smoke-venv/bin/python" -c "import json, sys; d = json.load(sys.stdin); assert d['network']['n_junctions'] == 12; assert d['sensor_placement']['final_identifiability']['full_set_collinearity'] <= 15.0"

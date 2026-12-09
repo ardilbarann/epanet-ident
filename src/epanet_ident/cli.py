@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -45,17 +46,35 @@ def _split_csv_arg(raw: str | None) -> list[str]:
 
 
 def _infer_timesteps(wn: Any, max_steps: int = 25) -> tuple[int, ...]:
+    """Infer EPANET reporting timesteps honoring ``report_start`` and ``statistic``."""
+    if max_steps < 1:
+        raise ValueError(f"max_steps must be >= 1, got {max_steps}.")
     duration = int(wn.options.time.duration)
     step = int(wn.options.time.report_timestep)
+    start = int(getattr(wn.options.time, "report_start", 0))
+    stat = str(getattr(wn.options.time, "statistic", "NONE")).strip().upper()
+
     if duration <= 0 or step <= 0:
         return (0,)
-    raw = list(range(0, duration + 1, step))
+    if stat in ("MINIMUM", "MAXIMUM", "RANGE", "AVERAGED"):
+        return (start + step,)
+
+    raw = list(range(start, duration + 1, step))
+    if not raw:
+        return (duration,)
     if len(raw) <= max_steps:
         return tuple(raw)
-    stride = max(1, len(raw) // max_steps)
+    if max_steps == 1:
+        return (raw[0],)
+
+    # Evenly subsample at most max_steps indices while preserving first and last step.
+    stride = math.ceil(len(raw) / max_steps)
     sampled = raw[::stride]
     if sampled[-1] != raw[-1]:
-        sampled.append(raw[-1])
+        if len(sampled) >= max_steps:
+            sampled[-1] = raw[-1]
+        else:
+            sampled.append(raw[-1])
     return tuple(sampled)
 
 
@@ -119,17 +138,18 @@ def _cmd_place_sensors(args: argparse.Namespace) -> int:
     candidates = _split_csv_arg(args.candidates)
 
     pressure_nodes = sorted(wn.junction_name_list)
+    node_set = set(wn.node_name_list)
+    link_set = set(wn.link_name_list)
     flow_links: list[str] = []
     if args.include_flows:
-        flow_links = sorted(wn.pipe_name_list)
+        flow_links = sorted(wn.link_name_list)
     else:
-        pipe_set = set(wn.pipe_name_list)
         for token in [*existing, *candidates]:
             if token.startswith("flow:"):
                 link_id = token.split(":", 1)[1]
-                if link_id in pipe_set and link_id not in flow_links:
+                if link_id in link_set and link_id not in flow_links:
                     flow_links.append(link_id)
-            elif token in pipe_set and token not in flow_links:
+            elif ":" not in token and token in link_set and token not in node_set and token not in flow_links:
                 flow_links.append(token)
 
     timesteps = _infer_timesteps(wn)
@@ -167,24 +187,32 @@ def _read_observed_csv(
     """Read observed values from CSV and align to ObservationSpec channel indices.
 
     Accepts columns ``(sensor_id, timestep_s, value)`` or
-    ``(kind, element_id, timestep_s, value)``.
+    ``(kind, element_id, timestep_s, value)`` (``kind`` is case-insensitive).
+    Raises ``ValueError`` for unknown sensors or duplicate ``(sensor_id, timestep_s)`` rows.
     """
     channel_lookup = {
         (ch.sensor_id, ch.timestep_s): idx for idx, ch in enumerate(spec.channels)
     }
     matched_idx: list[int] = []
     matched_vals: list[float] = []
+    seen_keys: set[tuple[str, int]] = set()
 
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None:
             raise ValueError(f"Observed CSV '{csv_path}' is empty.")
         fields = set(reader.fieldnames)
-        for row in reader:
+        for row_num, row in enumerate(reader, start=2):
             if "sensor_id" in fields and row.get("sensor_id"):
-                sid = spec.resolve_sensor_id(row["sensor_id"].strip())
+                raw_sid = row["sensor_id"].strip()
+                if ":" in raw_sid:
+                    prefix, elem = raw_sid.split(":", 1)
+                    raw_sid = f"{prefix.strip().lower()}:{elem.strip()}"
+                sid = spec.resolve_sensor_id(raw_sid)
             elif {"kind", "element_id"}.issubset(fields):
-                sid = f"{row['kind'].strip()}:{row['element_id'].strip()}"
+                kind_norm = row["kind"].strip().lower()
+                elem_norm = row["element_id"].strip()
+                sid = spec.resolve_sensor_id(f"{kind_norm}:{elem_norm}")
             else:
                 raise ValueError(
                     "Observed CSV must contain 'sensor_id,timestep_s,value' or "
@@ -192,7 +220,14 @@ def _read_observed_csv(
                 )
             t_s = int(float(row["timestep_s"]))
             val = float(row["value"])
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite observation value on CSV row {row_num}.")
             key = (sid, t_s)
+            if key in seen_keys:
+                raise ValueError(
+                    f"Duplicate observation for ({sid}, timestep_s={t_s}) on CSV row {row_num}."
+                )
+            seen_keys.add(key)
             if key in channel_lookup:
                 matched_idx.append(channel_lookup[key])
                 matched_vals.append(val)
@@ -205,7 +240,43 @@ def _read_observed_csv(
     return matched_idx, np.asarray(matched_vals, dtype=np.float64)
 
 
+def _stratified_split_indices(
+    obs_channel_indices: Sequence[int],
+    spec: ObservationSpec,
+    *,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Randomly split matched observations ~50/50 stratified by physical sensor."""
+    rng = np.random.default_rng(seed)
+    by_sensor: dict[str, list[int]] = {}
+    for pos, ch_idx in enumerate(obs_channel_indices):
+        sid = spec.channels[ch_idx].sensor_id
+        by_sensor.setdefault(sid, []).append(pos)
+
+    cal_pos: list[int] = []
+    test_pos: list[int] = []
+    for sid in sorted(by_sensor):
+        positions = list(by_sensor[sid])
+        rng.shuffle(positions)
+        mid = len(positions) // 2
+        if mid == 0 and len(positions) == 1:
+            if len(cal_pos) <= len(test_pos):
+                cal_pos.extend(positions)
+            else:
+                test_pos.extend(positions)
+        else:
+            cal_pos.extend(positions[:mid])
+            test_pos.extend(positions[mid:])
+
+    return np.asarray(cal_pos, dtype=np.intp), np.asarray(test_pos, dtype=np.intp)
+
+
 def _cmd_uq(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.roughness_cv) or args.roughness_cv <= 0.0:
+        raise ValueError(f"--roughness-cv must be finite and > 0, got {args.roughness_cv}.")
+    if not math.isfinite(args.demand_cv) or args.demand_cv <= 0.0:
+        raise ValueError(f"--demand-cv must be finite and > 0, got {args.demand_cv}.")
+
     wn = _load_network(args.model)
     params = _build_parameters(wn, args.group_by)
     pressure_nodes = _split_csv_arg(args.sensors)
@@ -227,11 +298,12 @@ def _cmd_uq(args: argparse.Namespace) -> int:
     priors: list[PriorSpec] = []
     for param, nom_val in zip(params, nominal, strict=True):
         cv = args.roughness_cv if param.kind == ParameterKind.ROUGHNESS else args.demand_cv
-        std_val = max(abs(float(nom_val)) * cv, 1e-6)
+        nom_f = float(nom_val)
+        std_val = abs(nom_f) * cv if abs(nom_f) > 0.0 else 1e-12
         priors.append(
             PriorSpec.lognormal(
                 param.name,
-                mean=float(nom_val),
+                mean=nom_f,
                 std=std_val,
                 bounds=param.bounds,
             )
@@ -249,23 +321,41 @@ def _cmd_uq(args: argparse.Namespace) -> int:
         "ensemble": ensemble.to_dict(),
     }
     coverage_report = None
+    exchangeability_note = ""
     if args.observed:
         obs_idx, obs_vals = _read_observed_csv(Path(args.observed), spec)
         idx_arr = np.asarray(obs_idx, dtype=np.intp)
         pred_mean = ensemble.mean[idx_arr]
-        pred_scale = np.maximum(ensemble.std[idx_arr], 1e-4)
+        noise_vec = spec.noise_std_vector()[idx_arr]
+        pred_scale = np.sqrt(ensemble.std[idx_arr] ** 2 + noise_vec**2)
 
-        split = len(obs_vals) // 2
+        cal_pos, test_pos = _stratified_split_indices(obs_idx, spec, seed=args.seed + 1)
         cal = calibrate_conformal(
-            obs_vals[:split],
-            pred_mean[:split],
+            obs_vals[cal_pos],
+            pred_mean[cal_pos],
             alpha=args.alpha,
-            scale_cal=pred_scale[:split],
+            scale_cal=pred_scale[cal_pos],
+            scale_floor=1e-12,
         )
-        lo, hi = cal.predict_interval(pred_mean[split:], scale=pred_scale[split:])
-        coverage_report = evaluate_coverage(obs_vals[split:], lo, hi, alpha=args.alpha)
+        lo, hi = cal.predict_interval(pred_mean[test_pos], scale=pred_scale[test_pos])
+        coverage_report = evaluate_coverage(obs_vals[test_pos], lo, hi, alpha=args.alpha)
+
+        min_cal_recommended = math.ceil(1.0 / args.alpha) - 1
+        note_parts = [
+            "Conformal calibration uses a seeded sensor-stratified 50/50 split with "
+            "total predictive scale sqrt(ensemble_std^2 + noise_std^2). "
+            "Finite-sample coverage guarantees assume exchangeable calibration/test units."
+        ]
+        if cal.n_calibration < min_cal_recommended:
+            note_parts.append(
+                f"Warning: n_calibration={cal.n_calibration} < {min_cal_recommended} for "
+                f"alpha={args.alpha:g}; quantile is infinite (+inf) to preserve finite-sample validity."
+            )
+        exchangeability_note = " ".join(note_parts)
+
         payload["conformal_calibration"] = cal.to_dict(json_safe=True)
         payload["coverage_evaluation"] = coverage_report.to_dict(json_safe=True)
+        payload["exchangeability_note"] = exchangeability_note
 
     if args.format == "json":
         print(to_json_string(payload))
@@ -281,7 +371,7 @@ def _cmd_uq(args: argparse.Namespace) -> int:
             f"- **Mean empirical interval width:** `{float(np.mean(ensemble.upper - ensemble.lower)):.4f}`",
         ]
         if coverage_report is not None:
-            lines.extend(["", coverage_report.to_markdown()])
+            lines.extend(["", coverage_report.to_markdown(), "", f"> {exchangeability_note}"])
         print("\n".join(lines))
     else:
         lines = [
@@ -293,7 +383,7 @@ def _cmd_uq(args: argparse.Namespace) -> int:
             f"Mean empirical band width: {float(np.mean(ensemble.upper - ensemble.lower)):.4f}",
         ]
         if coverage_report is not None:
-            lines.extend(["", coverage_report.to_text()])
+            lines.extend(["", coverage_report.to_text(), f"Note: {exchangeability_note}"])
         print("\n".join(lines))
     return 0
 
@@ -320,11 +410,9 @@ def run_demo_workflow(*, seed: int = 42, out_dir: Path | None = None) -> dict[st
         scaling=ScalingMode.SEMI_RELATIVE,
     )
 
-    # Pillar 1 & 2: Sparse single-sensor identifiability diagnosis
     sparse_sens = full_sens.subset_sensors(["pressure:J12"])
     sparse_report = analyze_identifiability(sparse_sens, gamma_max=15.0)
 
-    # Pillar 3: D-optimal placement adding 3 sensors to existing pressure:J12
     placement = optimize_sensor_placement(
         full_sens,
         budget=3,
@@ -339,7 +427,6 @@ def run_demo_workflow(*, seed: int = 42, out_dir: Path | None = None) -> dict[st
     deployed_spec, deployed_rows = full_spec.subset_sensors(deployed_sensors)
     deployed_model = EpanetForwardModel(wn, params, deployed_spec)
 
-    # Pillar 4: Monte Carlo ensemble + locally-scaled 90% conformal bands + defect test
     nominal = deployed_model.nominal_theta()
     priors = [
         PriorSpec.lognormal(
@@ -358,12 +445,12 @@ def run_demo_workflow(*, seed: int = 42, out_dir: Path | None = None) -> dict[st
         alpha=0.10,
     )
 
-    # Generate synthetic SCADA observations from slightly perturbed "true" network + sensor noise
+    # Use 12 independent calibration episodes (>= ceil(1/alpha)-1 = 10 at alpha=0.10)
+    # and 12 held-out test episodes to reflect episode-level exchangeability.
     rng = np.random.default_rng(seed + 100)
     noise_vec = deployed_spec.noise_std_vector()
-    # Calibration and nominal test sets drawn from exchangeable perturbed truth realizations
-    n_cal_runs = 6
-    n_test_runs = 6
+    n_cal_runs = 12
+    n_test_runs = 12
     cal_y_list: list[np.ndarray] = []
     cal_hat_list: list[np.ndarray] = []
     cal_scale_list: list[np.ndarray] = []
@@ -404,7 +491,6 @@ def run_demo_workflow(*, seed: int = 42, out_dir: Path | None = None) -> dict[st
         np.concatenate(test_y_list), test_lo, test_hi, alpha=0.10
     )
 
-    # Seeded defect: close primary pipe P4 to trigger an out-of-band hydraulic anomaly
     wn_defect = copy.deepcopy(wn)
     wn_defect.get_link("P4").initial_status = "Closed"
     defect_model = EpanetForwardModel(wn_defect, params, deployed_spec)
@@ -522,230 +608,65 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # diagnose
     p_diag = subparsers.add_parser(
         "diagnose",
         help="Compute sensitivity Jacobian and practical parameter identifiability report.",
     )
     p_diag.add_argument("model", help="Path to EPANET .inp file.")
-    p_diag.add_argument(
-        "--sensors",
-        default="",
-        help="Comma-separated pressure sensor junction IDs (default: all junctions).",
-    )
-    p_diag.add_argument(
-        "--flow-sensors",
-        default="",
-        help="Comma-separated flow sensor pipe IDs.",
-    )
-    p_diag.add_argument(
-        "--group-by",
-        choices=("diameter", "all"),
-        default="diameter",
-        help="Pipe roughness grouping strategy (default: diameter).",
-    )
-    p_diag.add_argument(
-        "--noise-pressure",
-        type=float,
-        default=0.2,
-        help="Pressure measurement noise std in meters (default: 0.2).",
-    )
-    p_diag.add_argument(
-        "--noise-flow",
-        type=float,
-        default=0.002,
-        help="Flow measurement noise std in m^3/s (default: 0.002).",
-    )
-    p_diag.add_argument(
-        "--gamma-max",
-        type=float,
-        default=15.0,
-        help="Brun collinearity threshold (default: 15.0).",
-    )
-    p_diag.add_argument(
-        "--scaling",
-        choices=("semi_relative", "raw", "relative"),
-        default="semi_relative",
-        help="Jacobian scaling mode (default: semi_relative).",
-    )
-    p_diag.add_argument(
-        "--scheme",
-        choices=("central", "forward"),
-        default="central",
-        help="Finite-difference scheme (default: central).",
-    )
-    p_diag.add_argument(
-        "--format",
-        choices=("text", "json", "markdown"),
-        default="text",
-        help="Output format (default: text).",
-    )
+    p_diag.add_argument("--sensors", default="", help="Comma-separated pressure sensor junction IDs.")
+    p_diag.add_argument("--flow-sensors", default="", help="Comma-separated flow sensor link IDs.")
+    p_diag.add_argument("--group-by", choices=("diameter", "all"), default="diameter")
+    p_diag.add_argument("--noise-pressure", type=float, default=0.2)
+    p_diag.add_argument("--noise-flow", type=float, default=0.002)
+    p_diag.add_argument("--gamma-max", type=float, default=15.0)
+    p_diag.add_argument("--scaling", choices=("semi_relative", "raw", "relative"), default="semi_relative")
+    p_diag.add_argument("--scheme", choices=("central", "forward"), default="central")
+    p_diag.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     p_diag.set_defaults(func=_cmd_diagnose)
 
-    # place-sensors
     p_place = subparsers.add_parser(
         "place-sensors",
         help="Optimize calibration sensor placement via D/A/E-optimality.",
     )
     p_place.add_argument("model", help="Path to EPANET .inp file.")
-    p_place.add_argument(
-        "--budget",
-        type=int,
-        required=True,
-        help="Number of new sensors to place.",
-    )
-    p_place.add_argument(
-        "--existing",
-        default="",
-        help="Comma-separated already deployed sensor IDs (e.g. J2 or pressure:J2,flow:P1).",
-    )
-    p_place.add_argument(
-        "--candidates",
-        default="",
-        help="Optional comma-separated candidate sensor IDs.",
-    )
-    p_place.add_argument(
-        "--include-flows",
-        action="store_true",
-        help="Include all pipes as candidate flow-meter locations in addition to junctions.",
-    )
-    p_place.add_argument(
-        "--criterion",
-        choices=("D", "A", "E", "d", "a", "e"),
-        default="D",
-        help="Optimality criterion: D (log-det), A (trace-inv), or E (lambda_min).",
-    )
-    p_place.add_argument(
-        "--group-by",
-        choices=("diameter", "all"),
-        default="diameter",
-        help="Pipe roughness grouping strategy (default: diameter).",
-    )
-    p_place.add_argument(
-        "--noise-pressure",
-        type=float,
-        default=0.2,
-        help="Pressure measurement noise std in meters (default: 0.2).",
-    )
-    p_place.add_argument(
-        "--noise-flow",
-        type=float,
-        default=0.002,
-        help="Flow measurement noise std in m^3/s (default: 0.002).",
-    )
-    p_place.add_argument(
-        "--gamma-max",
-        type=float,
-        default=15.0,
-        help="Brun collinearity threshold for final identifiability report (default: 15.0).",
-    )
-    p_place.add_argument(
-        "--format",
-        choices=("text", "json", "markdown"),
-        default="text",
-        help="Output format (default: text).",
-    )
+    p_place.add_argument("--budget", type=int, required=True)
+    p_place.add_argument("--existing", default="")
+    p_place.add_argument("--candidates", default="")
+    p_place.add_argument("--include-flows", action="store_true")
+    p_place.add_argument("--criterion", choices=("D", "A", "E", "d", "a", "e"), default="D")
+    p_place.add_argument("--group-by", choices=("diameter", "all"), default="diameter")
+    p_place.add_argument("--noise-pressure", type=float, default=0.2)
+    p_place.add_argument("--noise-flow", type=float, default=0.002)
+    p_place.add_argument("--gamma-max", type=float, default=15.0)
+    p_place.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     p_place.set_defaults(func=_cmd_place_sensors)
 
-    # uq
     p_uq = subparsers.add_parser(
         "uq",
         help="Run seeded Monte Carlo ensemble propagation and optional conformal calibration.",
     )
     p_uq.add_argument("model", help="Path to EPANET .inp file.")
-    p_uq.add_argument(
-        "--samples",
-        type=int,
-        default=40,
-        help="Number of Monte Carlo forward simulations (default: 40).",
-    )
-    p_uq.add_argument(
-        "--alpha",
-        type=float,
-        default=0.10,
-        help="Miscoverage rate for (1 - alpha) prediction intervals (default: 0.10).",
-    )
-    p_uq.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed for reproducible sampling (default: 42).",
-    )
-    p_uq.add_argument(
-        "--sensors",
-        default="",
-        help="Comma-separated pressure sensor junction IDs (default: all junctions).",
-    )
-    p_uq.add_argument(
-        "--flow-sensors",
-        default="",
-        help="Comma-separated flow sensor pipe IDs.",
-    )
-    p_uq.add_argument(
-        "--observed",
-        default="",
-        help="Optional CSV of observed SCADA measurements for split-conformal calibration.",
-    )
-    p_uq.add_argument(
-        "--group-by",
-        choices=("diameter", "all"),
-        default="diameter",
-        help="Pipe roughness grouping strategy (default: diameter).",
-    )
-    p_uq.add_argument(
-        "--roughness-cv",
-        type=float,
-        default=0.08,
-        help="Prior coefficient of variation for pipe roughness groups (default: 0.08).",
-    )
-    p_uq.add_argument(
-        "--demand-cv",
-        type=float,
-        default=0.12,
-        help="Prior coefficient of variation for demand multiplier (default: 0.12).",
-    )
-    p_uq.add_argument(
-        "--noise-pressure",
-        type=float,
-        default=0.2,
-        help="Pressure measurement noise std in meters (default: 0.2).",
-    )
-    p_uq.add_argument(
-        "--noise-flow",
-        type=float,
-        default=0.002,
-        help="Flow measurement noise std in m^3/s (default: 0.002).",
-    )
-    p_uq.add_argument(
-        "--format",
-        choices=("text", "json", "markdown"),
-        default="text",
-        help="Output format (default: text).",
-    )
+    p_uq.add_argument("--samples", type=int, default=40)
+    p_uq.add_argument("--alpha", type=float, default=0.10)
+    p_uq.add_argument("--seed", type=int, default=42)
+    p_uq.add_argument("--sensors", default="")
+    p_uq.add_argument("--flow-sensors", default="")
+    p_uq.add_argument("--observed", default="")
+    p_uq.add_argument("--group-by", choices=("diameter", "all"), default="diameter")
+    p_uq.add_argument("--roughness-cv", type=float, default=0.08)
+    p_uq.add_argument("--demand-cv", type=float, default=0.12)
+    p_uq.add_argument("--noise-pressure", type=float, default=0.2)
+    p_uq.add_argument("--noise-flow", type=float, default=0.002)
+    p_uq.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     p_uq.set_defaults(func=_cmd_uq)
 
-    # demo
     p_demo = subparsers.add_parser(
         "demo",
         help="Run end-to-end 4-pillar benchmark demo on a self-contained synthetic network.",
     )
-    p_demo.add_argument(
-        "--out-dir",
-        default="",
-        help="Optional directory to save benchmark_network.inp and demo reports.",
-    )
-    p_demo.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="Random seed (default: 42).",
-    )
-    p_demo.add_argument(
-        "--format",
-        choices=("text", "json", "markdown"),
-        default="text",
-        help="Output format (default: text).",
-    )
+    p_demo.add_argument("--out-dir", default="")
+    p_demo.add_argument("--seed", type=int, default=42)
+    p_demo.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     p_demo.set_defaults(func=_cmd_demo)
 
     return parser

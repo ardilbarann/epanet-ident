@@ -2,8 +2,9 @@
 
 Implements:
 - Noise-weighted Fisher Information Matrix (FIM) ``F = J_tilde^T J_tilde``
-- Singular value spectrum, condition number, and numerical rank
-- Nullspace-aware Cramér-Rao lower bounds on parameter standard errors
+- SVD spectrum, condition number, and numerical rank computed directly on ``J_tilde``
+- SVD-based nullspace-aware Cramér-Rao lower bounds on parameter standard errors
+  (avoiding condition-number squaring in ``J_tilde^T J_tilde``)
 - Brun et al. (2001, 2002) collinearity index ``gamma_K = 1 / sigma_min(J_hat_K)``
 - Automatic largest-identifiable-subset and confounded-group detection
 """
@@ -200,8 +201,10 @@ def _collinearity_from_normalized(
         return 1.0
     sub = j_hat[:, list(subset_indices)]
     svals = np.linalg.svd(sub, compute_uv=False)
+    sigma_max = float(svals[0])
     sigma_min = float(svals[-1])
-    if sigma_min <= zero_tol:
+    sv_zero = max(zero_tol, float(np.finfo(float).eps) * max(m, k) * sigma_max)
+    if sigma_max <= zero_tol or sigma_min <= sv_zero:
         return math.inf
     return float(1.0 / sigma_min)
 
@@ -217,15 +220,6 @@ def collinearity_index(
     Columns of the noise-whitened Jacobian are normalized to unit Euclidean norm
     prior to SVD. Returns ``1.0`` for orthogonal columns and ``math.inf`` if any
     column has negligible norm, ``|K| > m``, or the subset is rank-deficient.
-
-    Args:
-        sensitivity: Sensitivity Jacobian result.
-        subset_indices: Optional column indices defining parameter subset ``K``.
-            Defaults to all parameters ``0 .. p-1``.
-        zero_tol: Norm / singular-value floor treated as numerically zero.
-
-    Returns:
-        Collinearity index ``gamma_K >= 1.0`` (or ``math.inf``).
     """
     p = sensitivity.n_parameters
     indices = list(range(p)) if subset_indices is None else list(subset_indices)
@@ -246,37 +240,65 @@ def collinearity_index(
     )
 
 
+def _svd_spectrum_metrics(
+    j_tilde: NDArray[np.float64],
+    *,
+    rank_rtol: float = 1e-8,
+) -> tuple[NDArray[np.float64], int, float, NDArray[np.float64]]:
+    """Compute singular values, numerical rank, condition number, and Cramér-Rao SEs via SVD.
+
+    Operating directly on ``J_tilde`` rather than ``J_tilde^T J_tilde`` avoids
+    condition-number squaring and retains full double-precision accuracy up to
+    ``cond(J_tilde) ~ 1e14``. Parameters with non-negligible projection onto the
+    SVD nullspace receive ``math.inf``.
+    """
+    m, p = j_tilde.shape
+    singular_values = np.zeros(p, dtype=np.float64)
+    if p == 0:
+        return singular_values, 0, math.inf, np.empty(0, dtype=np.float64)
+    if m == 0:
+        return singular_values, 0, math.inf, np.full(p, math.inf, dtype=np.float64)
+
+    _, s_raw, vt = np.linalg.svd(j_tilde, full_matrices=True)
+    singular_values[: len(s_raw)] = s_raw
+    sigma_max = float(singular_values[0])
+    sigma_min = float(singular_values[-1])
+
+    if sigma_max <= 1e-15:
+        return singular_values, 0, math.inf, np.full(p, math.inf, dtype=np.float64)
+
+    eps_tol = float(np.finfo(float).eps) * max(m, p) * sigma_max
+    sv_tol = max(rank_rtol * sigma_max, eps_tol, 1e-15)
+    active = singular_values > sv_tol
+    null_mask = ~active
+    numerical_rank = int(np.sum(active))
+
+    if numerical_rank < p or sigma_min <= max(1e-15, eps_tol):
+        condition_number = math.inf
+    else:
+        condition_number = float(sigma_max / sigma_min)
+
+    cr_stds = np.empty(p, dtype=np.float64)
+    for j in range(p):
+        if np.any(null_mask):
+            null_proj = float(np.sum(vt[null_mask, j] ** 2))
+            if null_proj > 1e-10:
+                cr_stds[j] = math.inf
+                continue
+        var_j = float(np.sum((vt[active, j] / singular_values[active]) ** 2))
+        cr_stds[j] = math.sqrt(max(var_j, 0.0))
+
+    return singular_values, numerical_rank, condition_number, cr_stds
+
+
 def _cramer_rao_stds(
-    fim: NDArray[np.float64],
+    j_tilde: NDArray[np.float64],
     *,
     rank_rtol: float = 1e-8,
 ) -> NDArray[np.float64]:
-    """Compute nullspace-aware Cramér-Rao standard errors ``sqrt((F^-1)_jj)``.
-
-    Parameters with non-negligible projection onto the nullspace of ``F`` receive
-    ``math.inf`` rather than a misleading finite pseudoinverse estimate.
-    """
-    p = int(fim.shape[0])
-    eigvals, eigvecs = np.linalg.eigh(fim)
-    eigvals_pos = np.maximum(eigvals, 0.0)
-    max_eig = float(eigvals_pos[-1]) if p > 0 else 0.0
-    if max_eig <= 1e-30:
-        return np.full(p, math.inf, dtype=np.float64)
-
-    eig_tol = max((rank_rtol**2) * max_eig, 1e-30)
-    active = eigvals_pos > eig_tol
-    null_mask = ~active
-
-    stds = np.empty(p, dtype=np.float64)
-    for j in range(p):
-        if np.any(null_mask):
-            null_proj = float(np.sum(eigvecs[j, null_mask] ** 2))
-            if null_proj > 1e-10:
-                stds[j] = math.inf
-                continue
-        var_j = float(np.sum((eigvecs[j, active] ** 2) / eigvals_pos[active]))
-        stds[j] = math.sqrt(max(var_j, 0.0))
-    return stds
+    """Compute nullspace-aware Cramér-Rao standard errors directly from ``J_tilde`` via SVD."""
+    _, _, _, cr_stds = _svd_spectrum_metrics(j_tilde, rank_rtol=rank_rtol)
+    return cr_stds
 
 
 def _search_largest_identifiable_subset(
@@ -290,17 +312,18 @@ def _search_largest_identifiable_subset(
     sensitivity_tol: float,
 ) -> IdentifiableSubset:
     p = len(names)
-    sensitive_indices = [j for j in range(p) if float(msqr[j]) > sensitivity_tol]
+    sensitive_indices = [
+        j for j in range(p) if float(msqr[j]) > sensitivity_tol and float(col_norms[j]) > 1e-15
+    ]
 
     best_indices: tuple[int, ...] = ()
-    best_gamma = 1.0
+    best_gamma = math.inf
     best_msqr = 0.0
 
     if not sensitive_indices:
         best_indices = ()
         best_gamma = math.inf
     elif len(sensitive_indices) <= 12:
-        # Exact exhaustive search over subsets from largest cardinality downward.
         for size in range(len(sensitive_indices), 0, -1):
             found_at_size = False
             size_best_indices: tuple[int, ...] = ()
@@ -323,7 +346,6 @@ def _search_largest_identifiable_subset(
                 best_gamma = size_best_gamma
                 break
     else:
-        # Greedy forward addition + 1-swap refinement for larger parameter counts.
         ranked = sorted(sensitive_indices, key=lambda idx: float(msqr[idx]), reverse=True)
         chosen: list[int] = [ranked[0]]
         current_gamma = 1.0
@@ -348,7 +370,6 @@ def _search_largest_identifiable_subset(
             remaining.remove(best_cand)
             current_gamma = best_cand_gamma
 
-        # Single-swap refinement to maximize total delta_msqr at the same cardinality.
         improved = True
         while improved and remaining:
             improved = False
@@ -378,13 +399,12 @@ def _search_largest_identifiable_subset(
     excluded_reasons: dict[str, str] = {}
 
     for j in excluded_indices:
-        if float(msqr[j]) <= sensitivity_tol:
+        if float(msqr[j]) <= sensitivity_tol or float(col_norms[j]) <= 1e-15:
             excluded_reasons[names[j]] = (
                 f"negligible sensitivity (delta_msqr={msqr[j]:.3e} <= {sensitivity_tol:.1e})"
             )
             continue
 
-        # Check pairwise confounding against included parameters first.
         confounded_partners: list[tuple[str, float]] = []
         for inc in best_indices:
             key = (min(j, inc), max(j, inc))
@@ -426,22 +446,7 @@ def analyze_identifiability(
     sensitivity_tol: float = 1e-6,
     rank_rtol: float = 1e-8,
 ) -> IdentifiabilityReport:
-    """Perform full practical identifiability diagnostics on a sensitivity Jacobian.
-
-    Args:
-        sensitivity: Computed :class:`SensitivityResult`.
-        gamma_max: Maximum acceptable Brun collinearity index for a parameter
-            subset to be considered practically identifiable (Brun et al., 2001
-            commonly recommend ``10`` to ``20``; default ``15.0``).
-        sensitivity_tol: Minimum ``delta_msqr`` threshold below which a
-            parameter is flagged as insensitive / unidentifiable alone.
-        rank_rtol: Relative singular-value threshold for numerical rank and
-            nullspace detection.
-
-    Returns:
-        :class:`IdentifiabilityReport` with spectral, Cramér-Rao, pairwise, and
-        identifiable-subset diagnostics.
-    """
+    """Perform full practical identifiability diagnostics on a sensitivity Jacobian."""
     if gamma_max < 1.0 or not math.isfinite(gamma_max):
         raise ValueError(f"gamma_max must be finite and >= 1.0, got {gamma_max}.")
     if sensitivity_tol < 0.0 or not math.isfinite(sensitivity_tol):
@@ -454,29 +459,15 @@ def analyze_identifiability(
     m, p = j_tilde.shape
 
     fim = compute_fim(sensitivity)
-    raw_svals = np.linalg.svd(j_tilde, compute_uv=False)
-    singular_values = np.zeros(p, dtype=np.float64)
-    singular_values[: len(raw_svals)] = raw_svals
-
-    eigvals = np.maximum(np.linalg.eigvalsh(fim)[::-1], 0.0)
-    sigma_max = float(singular_values[0]) if p > 0 else 0.0
-    sigma_min = float(singular_values[-1]) if p > 0 else 0.0
-
-    if sigma_max <= 1e-15 or sigma_min <= 1e-15:
-        condition_number = math.inf
-    else:
-        condition_number = float(sigma_max / sigma_min)
-
-    if sigma_max <= 1e-15:
-        numerical_rank = 0
-    else:
-        numerical_rank = int(np.sum(singular_values > rank_rtol * sigma_max))
+    singular_values, numerical_rank, condition_number, cr_stds = _svd_spectrum_metrics(
+        j_tilde, rank_rtol=rank_rtol
+    )
+    eigvals = singular_values**2
 
     col_norms = np.linalg.norm(j_tilde, axis=0)
     full_gamma = _collinearity_from_normalized(j_hat, col_norms, list(range(p)))
 
     msqr = sensitivity.msqr_sensitivity
-    cr_stds = _cramer_rao_stds(fim, rank_rtol=rank_rtol)
 
     diagnostics: list[ParameterDiagnostic] = []
     for j in range(p):
@@ -500,7 +491,9 @@ def analyze_identifiability(
                 cramer_rao_std=cr_std,
                 cramer_rao_std_raw=cr_std_raw,
                 cramer_rao_ci95=ci95,
-                identifiable_alone=bool(float(msqr[j]) > sensitivity_tol),
+                identifiable_alone=bool(
+                    float(msqr[j]) > sensitivity_tol and float(col_norms[j]) > 1e-15
+                ),
             )
         )
 

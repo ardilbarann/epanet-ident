@@ -119,31 +119,35 @@ def main() -> None:
         f"({ensemble.n_succeeded}/{ensemble.n_requested} succeeded)"
     )
 
-    # Calibrate locally-scaled conformal bands against synthetic noisy SCADA data
+    # Calibrate locally-scaled conformal bands against 12 independent synthetic SCADA episodes
     rng = np.random.default_rng(142)
     noise_vec = deployed_spec.noise_std_vector()
     local_scale = np.sqrt(ensemble.std**2 + noise_vec**2)
 
+    n_cal_runs = 12
+    n_test_runs = 12
     cal_y: list[np.ndarray] = []
     test_y: list[np.ndarray] = []
-    for idx in range(10):
+    for idx in range(n_cal_runs + n_test_runs):
         theta_draw = np.asarray(
             [priors[j].sample(rng, 1, fallback_bounds=params[j].bounds)[0] for j in range(len(params))],
             dtype=np.float64,
         )
         obs = deployed_model.evaluate(theta_draw) + rng.normal(0.0, noise_vec)
-        if idx < 5:
+        if idx < n_cal_runs:
             cal_y.append(obs)
         else:
             test_y.append(obs)
 
     conformal = calibrate_conformal(
         np.concatenate(cal_y),
-        np.tile(ensemble.mean, 5),
+        np.tile(ensemble.mean, n_cal_runs),
         alpha=0.10,
-        scale_cal=np.tile(local_scale, 5),
+        scale_cal=np.tile(local_scale, n_cal_runs),
     )
-    lo, hi = conformal.predict_interval(np.tile(ensemble.mean, 5), scale=np.tile(local_scale, 5))
+    lo, hi = conformal.predict_interval(
+        np.tile(ensemble.mean, n_test_runs), scale=np.tile(local_scale, n_test_runs)
+    )
     nominal_cov = evaluate_coverage(np.concatenate(test_y), lo, hi, alpha=0.10)
     print("\nNominal held-out conformal coverage:")
     print(nominal_cov.to_text())

@@ -55,8 +55,11 @@ class PriorSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_spec(self) -> PriorSpec:
-        if not self.parameter_name.strip():
+        stripped = self.parameter_name.strip()
+        if not stripped:
             raise ValueError("PriorSpec.parameter_name must be non-empty.")
+        if stripped != self.parameter_name:
+            object.__setattr__(self, "parameter_name", stripped)
 
         if self.bounds is not None:
             b_lo, b_hi = self.bounds
@@ -78,11 +81,24 @@ class PriorSpec(BaseModel):
                 or self.std <= 0.0
             ):
                 raise ValueError("LOGNORMAL prior requires finite mean > 0 and std > 0.")
+            if self.bounds is not None and self.bounds[1] <= 0.0:
+                raise ValueError(
+                    f"LOGNORMAL prior has strictly positive support and does not overlap "
+                    f"bounds {self.bounds}."
+                )
         elif self.distribution == PriorDistribution.UNIFORM:
             if self.low is None or self.high is None:
                 raise ValueError("UNIFORM prior requires 'low' and 'high'.")
             if not (math.isfinite(self.low) and math.isfinite(self.high)) or self.low >= self.high:
                 raise ValueError("UNIFORM prior requires finite low < high.")
+            if self.bounds is not None:
+                ov_lo = max(self.low, self.bounds[0])
+                ov_hi = min(self.high, self.bounds[1])
+                if ov_lo >= ov_hi:
+                    raise ValueError(
+                        f"UNIFORM prior [{self.low}, {self.high}] has empty overlap with "
+                        f"bounds {self.bounds}."
+                    )
         return self
 
     @classmethod
@@ -143,7 +159,12 @@ class PriorSpec(BaseModel):
         *,
         fallback_bounds: tuple[float, float] | None = None,
     ) -> NDArray[np.float64]:
-        """Draw ``size`` samples from this prior with optional bounds clipping."""
+        """Draw ``size`` samples from this prior with optional bounds clipping.
+
+        When both ``self.bounds`` and ``fallback_bounds`` are supplied, draws
+        are clipped to their intersection so physical parameter bounds cannot
+        be silently bypassed.
+        """
         if size < 1:
             raise ValueError(f"size must be >= 1, got {size}.")
 
@@ -152,7 +173,7 @@ class PriorSpec(BaseModel):
             draws = rng.normal(loc=self.mean, scale=self.std, size=size)
         elif self.distribution == PriorDistribution.LOGNORMAL:
             assert self.mean is not None and self.std is not None
-            sigma_sq = math.log(1.0 + (self.std / self.mean) ** 2)
+            sigma_sq = math.log1p((self.std / self.mean) ** 2)
             sigma_ln = math.sqrt(sigma_sq)
             mu_ln = math.log(self.mean) - 0.5 * sigma_sq
             draws = rng.lognormal(mean=mu_ln, sigma=sigma_ln, size=size)
@@ -160,7 +181,21 @@ class PriorSpec(BaseModel):
             assert self.low is not None and self.high is not None
             draws = rng.uniform(low=self.low, high=self.high, size=size)
 
-        eff_bounds = self.bounds if self.bounds is not None else fallback_bounds
+        eff_bounds: tuple[float, float] | None
+        if self.bounds is not None and fallback_bounds is not None:
+            inter_lo = max(self.bounds[0], fallback_bounds[0])
+            inter_hi = min(self.bounds[1], fallback_bounds[1])
+            if inter_lo >= inter_hi:
+                raise ValueError(
+                    f"Prior '{self.parameter_name}' bounds {self.bounds} have empty "
+                    f"intersection with parameter bounds {fallback_bounds}."
+                )
+            eff_bounds = (inter_lo, inter_hi)
+        elif self.bounds is not None:
+            eff_bounds = self.bounds
+        else:
+            eff_bounds = fallback_bounds
+
         if eff_bounds is not None:
             draws = np.clip(draws, eff_bounds[0], eff_bounds[1])
         return np.asarray(draws, dtype=np.float64)
@@ -229,6 +264,16 @@ class EnsembleUQResult:
         }
 
 
+def _clean_json_float(value: float, *, json_safe: bool) -> float | str:
+    if not json_safe:
+        return float(value)
+    if math.isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    if math.isnan(value):
+        return "NaN"
+    return float(value)
+
+
 @dataclass(frozen=True)
 class ConformalCalibration:
     """Fitted split-conformal or locally-scaled (studentized) conformal calibrator."""
@@ -273,14 +318,11 @@ class ConformalCalibration:
         return lower, upper
 
     def to_dict(self, *, json_safe: bool = False) -> dict[str, Any]:
-        q_val: float | str = self.quantile
-        if json_safe and math.isinf(self.quantile):
-            q_val = "Infinity"
         return {
             "alpha": self.alpha,
             "target_coverage": self.target_coverage,
             "method": self.method,
-            "quantile": q_val,
+            "quantile": _clean_json_float(self.quantile, json_safe=json_safe),
             "n_calibration": self.n_calibration,
             "scale_floor": self.scale_floor,
         }
@@ -303,25 +345,20 @@ class CoverageReport:
     max_normalized_residual: float
 
     def to_dict(self, *, json_safe: bool = False) -> dict[str, Any]:
-        def _clean(v: float) -> float | str:
-            if json_safe and math.isinf(v):
-                return "Infinity" if v > 0 else "-Infinity"
-            if json_safe and math.isnan(v):
-                return "NaN"
-            return float(v)
-
         return {
             "n_points": self.n_points,
             "alpha": self.alpha,
             "target_coverage": self.target_coverage,
             "empirical_coverage": self.empirical_coverage,
             "coverage_gap": self.coverage_gap,
-            "mean_width": _clean(self.mean_width),
-            "median_width": _clean(self.median_width),
-            "winkler_score": _clean(self.winkler_score),
+            "mean_width": _clean_json_float(self.mean_width, json_safe=json_safe),
+            "median_width": _clean_json_float(self.median_width, json_safe=json_safe),
+            "winkler_score": _clean_json_float(self.winkler_score, json_safe=json_safe),
             "anomaly_indices": list(self.anomaly_indices),
             "n_anomalies": self.n_anomalies,
-            "max_normalized_residual": _clean(self.max_normalized_residual),
+            "max_normalized_residual": _clean_json_float(
+                self.max_normalized_residual, json_safe=json_safe
+            ),
         }
 
     def to_markdown(self) -> str:
@@ -358,8 +395,10 @@ def propagate_linearized(
         alpha: Miscoverage rate for Gaussian ``(1 - alpha)`` intervals (default ``0.10``).
         include_obs_noise: If ``True``, add observation noise variance
             ``diag(noise_std^2)`` to yield predictive rather than purely parametric bands.
-        param_cov_scaled: If ``True``, interpret ``param_cov`` in the Jacobian's
-            ``SEMI_RELATIVE`` dimensionless parameter space.
+        param_cov_scaled: If ``True``, interpret ``param_cov`` in dimensionless
+            scaled parameter coordinates ``theta_j / s_j`` (matching ``report.fim``
+            for ``SEMI_RELATIVE`` and ``RELATIVE`` sensitivity results). Unsupported
+            for ``ScalingMode.RAW`` where ``parameter_scales`` are unscaled ones.
 
     Returns:
         :class:`LinearizedUQResult` with mean, std, covariance, and Gaussian bands.
@@ -383,12 +422,12 @@ def propagate_linearized(
         )
 
     if param_cov_scaled:
-        if sensitivity.scaling == ScalingMode.RELATIVE:
+        if sensitivity.scaling == ScalingMode.RAW:
             raise ValueError(
-                "param_cov_scaled=True is unsupported for RELATIVE scaling; "
-                "use RAW or SEMI_RELATIVE."
+                "param_cov_scaled=True requires SEMI_RELATIVE or RELATIVE scaling "
+                "(RAW scaling has no dimensionless parameter scaling)."
             )
-        jac = sensitivity.jacobian
+        jac = sensitivity.raw_jacobian * sensitivity.parameter_scales[None, :]
     else:
         jac = sensitivity.raw_jacobian
 
@@ -426,6 +465,14 @@ def _evaluate_sample_safe(
         return None, str(exc)
 
 
+def _eval_sample_worker(
+    args: tuple[ForwardModel, NDArray[np.float64]],
+) -> tuple[NDArray[np.float64] | None, str | None]:
+    """Top-level picklable worker for ProcessPoolExecutor (safe under macOS spawn)."""
+    model, theta = args
+    return _evaluate_sample_safe(model, theta)
+
+
 def propagate_monte_carlo(
     model: ForwardModel,
     prior_specs: Sequence[PriorSpec],
@@ -434,19 +481,23 @@ def propagate_monte_carlo(
     seed: int = 42,
     alpha: float = 0.10,
     n_workers: int = 1,
-    executor: Literal["thread", "process"] = "thread",
+    executor: Literal["process", "thread"] = "process",
     clip_to_param_bounds: bool = True,
 ) -> EnsembleUQResult:
     """Propagate parameter prior ensembles through the nonlinear forward model.
 
     Failed simulations are caught and reported honestly via ``failed_samples``
-    rather than silently ignored or crashing the ensemble unless all runs fail.
+    rather than silently ignored. Raises :class:`SimulationError` if fewer than
+    two samples succeed (since sample standard deviation and interval quantiles
+    cannot be estimated from a single realization).
     """
     _validate_alpha(alpha)
     if n_samples < 2:
         raise ValueError(f"n_samples must be >= 2, got {n_samples}.")
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}.")
+    if executor not in ("process", "thread"):
+        raise ValueError(f"Unsupported executor '{executor}'; expected 'process' or 'thread'.")
 
     param_names = tuple(param.name for param in model.parameters)
     spec_map = {spec.parameter_name: spec for spec in prior_specs}
@@ -472,14 +523,13 @@ def propagate_monte_carlo(
     draw_list = [theta_draws[i, :] for i in range(n_samples)]
     if n_workers == 1:
         results = [_evaluate_sample_safe(model, pt) for pt in draw_list]
-    elif executor == "thread":
+    elif executor == "process":
+        work_items = [(model, pt) for pt in draw_list]
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(_eval_sample_worker, work_items))
+    else:
         with ThreadPoolExecutor(max_workers=n_workers) as pool:
             results = list(pool.map(lambda pt: _evaluate_sample_safe(model, pt), draw_list))
-    elif executor == "process":
-        with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            results = list(pool.map(_evaluate_sample_safe, [model] * n_samples, draw_list))
-    else:
-        raise ValueError(f"Unsupported executor '{executor}'; expected 'thread' or 'process'.")
 
     succeeded_thetas: list[NDArray[np.float64]] = []
     succeeded_outputs: list[NDArray[np.float64]] = []
@@ -492,15 +542,17 @@ def propagate_monte_carlo(
         else:
             failures.append(err_i or "Unknown simulation failure")
 
-    if not succeeded_outputs:
+    if len(succeeded_outputs) < 2:
+        first_err = failures[0] if failures else "insufficient samples"
         raise SimulationError(
-            f"All {n_samples} Monte Carlo forward evaluations failed. First error: {failures[0]}"
+            f"Only {len(succeeded_outputs)}/{n_samples} Monte Carlo forward evaluations "
+            f"succeeded (need at least 2 to estimate uncertainty). First error: {first_err}"
         )
 
     theta_ok = np.vstack(succeeded_thetas)
     samples = np.vstack(succeeded_outputs)
     mean = np.mean(samples, axis=0)
-    std = np.std(samples, axis=0, ddof=1) if samples.shape[0] > 1 else np.zeros_like(mean)
+    std = np.std(samples, axis=0, ddof=1)
     lower = np.quantile(samples, alpha / 2.0, axis=0)
     upper = np.quantile(samples, 1.0 - alpha / 2.0, axis=0)
 
@@ -534,17 +586,28 @@ def calibrate_conformal(
 
     Uses the exact finite-sample order statistic at rank
     ``k = ceil((n + 1) * (1 - alpha))`` (Lei et al., 2018), guaranteeing
-    marginal coverage ``>= 1 - alpha`` under exchangeability. When
-    ``k > n`` (calibration set too small for ``alpha``), ``quantile`` is set to
-    ``math.inf`` so the finite-sample guarantee remains formally valid.
+    marginal coverage ``>= 1 - alpha`` under exchangeability of the calibration
+    and test nonconformity scores. When ``k > n`` (calibration set too small for
+    ``alpha``), ``quantile`` is set to ``math.inf`` so the finite-sample guarantee
+    remains formally valid.
+
+    Note on hydraulic time-series / spatial dependence:
+        Observations collected across multiple sensors or consecutive hours of
+        the *same* hydraulic realization share common demand/roughness errors.
+        The formal finite-sample guarantee applies strictly when calibration and
+        test units are exchangeable (for example, independent days or hydraulic
+        episodes, using at least ``ceil(1 / alpha) - 1`` independent episodes —
+        e.g., ``>= 10`` episodes at ``alpha = 0.10``). Pooling correlated channels
+        within a single day yields a practical empirical calibration but has
+        smaller effective sample size than the raw channel count.
 
     Args:
         y_cal: Observed calibration series of length ``n``.
         y_hat_cal: Model point predictions aligned with ``y_cal``.
         alpha: Miscoverage level in ``(0, 1)`` (e.g. ``0.10`` for 90% coverage).
-        scale_cal: Optional positive local uncertainty scale (e.g. FOSM or Monte
-            Carlo standard deviation) yielding adaptive locally-scaled bands
-            ``y_hat +/- q * max(scale, scale_floor)``.
+        scale_cal: Optional positive local uncertainty scale (e.g.
+            ``sqrt(ensemble_std^2 + noise_std^2)``) yielding adaptive
+            locally-scaled bands ``y_hat +/- q * max(scale, scale_floor)``.
         scale_floor: Positive floor preventing division by zero in studentized scores.
 
     Returns:
@@ -583,7 +646,6 @@ def calibrate_conformal(
         method = "locally_scaled"
 
     n = int(scores.size)
-    # Round to 12 decimals before ceil to avoid IEEE-754 artefacts such as 9.000000000000002.
     rank_k = math.ceil(round((n + 1) * (1.0 - alpha), 12))
     if rank_k > n:
         q = math.inf
@@ -629,6 +691,8 @@ def evaluate_coverage(
         raise ValueError("Evaluation arrays must be non-empty.")
     if not np.all(np.isfinite(y_arr)):
         raise ValueError("y_true must contain finite numbers.")
+    if np.any(np.isnan(lo_arr)) or np.any(np.isnan(hi_arr)):
+        raise ValueError("lower and upper bounds must not contain NaN values.")
     if np.any(lo_arr > hi_arr + 1e-12):
         raise ValueError("lower bound exceeds upper bound for at least one element.")
 

@@ -55,9 +55,9 @@ dev = [
 epanet-ident = "epanet_ident.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/epanet-ident/epanet-ident"
-Repository = "https://github.com/epanet-ident/epanet-ident"
-Issues = "https://github.com/epanet-ident/epanet-ident/issues"
+Homepage = "https://github.com/ardilbarann/epanet-ident"
+Repository = "https://github.com/ardilbarann/epanet-ident"
+Issues = "https://github.com/ardilbarann/epanet-ident/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/epanet_ident"]

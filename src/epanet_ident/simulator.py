@@ -12,8 +12,10 @@ import copy
 import math
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Sequence
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -24,6 +26,19 @@ from epanet_ident.parameters import (
     ParameterGroup,
     ParameterKind,
     resolve_nominal_vector,
+)
+
+# Module-level lock serializing in-process EPANET C-library and working-directory
+# transitions. Use ProcessPoolExecutor (the default for n_workers > 1) for true
+# multi-core parallelism without native library thread contention.
+_EPANET_LOCK = threading.Lock()
+
+_CONVERGENCE_FAILURE_TOKENS: tuple[str, ...] = (
+    "unbalanced",
+    "not achieved",
+    "did not converge",
+    "convergence",
+    "cannot solve",
 )
 
 
@@ -94,7 +109,7 @@ class ObservationChannel(BaseModel):
 
 
 class ObservationSpec(BaseModel):
-    """Ordered collection of observation channels defining the model output vector ``y``."""
+    """Ordered collection of unique observation channels defining the model output vector ``y``."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -107,6 +122,15 @@ class ObservationSpec(BaseModel):
     ) -> tuple[ObservationChannel, ...]:
         if not value:
             raise ValueError("ObservationSpec must contain at least one ObservationChannel.")
+        seen: set[tuple[ObservationKind, str, int]] = set()
+        for ch in value:
+            key = (ch.kind, ch.element_id, ch.timestep_s)
+            if key in seen:
+                raise ValueError(
+                    f"Duplicate observation channel ({ch.kind.value}, '{ch.element_id}', "
+                    f"timestep_s={ch.timestep_s}) in ObservationSpec."
+                )
+            seen.add(key)
         return value
 
     @property
@@ -310,12 +334,20 @@ class CallableForwardModel:
 
 
 class EpanetForwardModel:
-    """Thread-safe, isolated EPANET 2.2 forward model backed by WNTR.
+    """Isolated, picklable EPANET 2.2 forward model backed by WNTR.
 
     Each call to :meth:`evaluate` deep-copies the baseline
-    ``WaterNetworkModel`` and runs ``wntr.sim.EpanetSimulator`` inside a fresh
-    :class:`tempfile.TemporaryDirectory`, leaving zero stray ``.inp``, ``.rpt``,
-    or ``.bin`` files on disk and never mutating the caller's network object.
+    ``WaterNetworkModel``, switches working directory into a fresh
+    :class:`tempfile.TemporaryDirectory` under a process-local lock, and runs
+    ``wntr.sim.EpanetSimulator``. This prevents stray ``.inp``, ``.rpt``,
+    ``.bin``, or ``enXXXXXX`` scratch files even when the caller's working
+    directory is read-only, prevents native C-library thread corruption, and
+    never mutates the caller's network object.
+
+    For parallel execution across multiple cores, use
+    :class:`concurrent.futures.ProcessPoolExecutor` (the default for
+    ``n_workers > 1`` in :func:`~epanet_ident.compute_jacobian` and
+    :func:`~epanet_ident.propagate_monte_carlo`).
     """
 
     def __init__(
@@ -339,6 +371,13 @@ class EpanetForwardModel:
         self._epanet_version = float(epanet_version)
         self._convergence_error = bool(convergence_error)
 
+        demand_model = str(self._base_wn.options.hydraulic.demand_model).upper()
+        if self._epanet_version < 2.2 and demand_model in ("PDD", "PDA"):
+            raise ValueError(
+                f"EPANET version {self._epanet_version} does not support pressure-driven "
+                f"demand ({demand_model}); use epanet_version=2.2."
+            )
+
         self._validate_references()
         self._baseline_demands: dict[str, tuple[float, ...]] = {
             jid: tuple(
@@ -348,12 +387,21 @@ class EpanetForwardModel:
         }
         self._nominal = resolve_nominal_vector(self._base_wn, self._parameters)
 
+    @property
+    def thread_safe(self) -> bool:
+        """Whether the underlying EPANET version supports multi-threaded handles."""
+        return self._epanet_version >= 2.2
+
     def _validate_references(self) -> None:
         pipe_set = set(self._base_wn.pipe_name_list)
         junction_set = set(self._base_wn.junction_name_list)
         valve_set = set(self._base_wn.valve_name_list)
         node_set = set(self._base_wn.node_name_list)
         link_set = set(self._base_wn.link_name_list)
+
+        # Reject overlapping element_ids across same-kind non-DEMAND_MULTIPLIER groups
+        # because last-write-wins would silently zero the sensitivity of earlier groups.
+        claimed: dict[tuple[ParameterKind, str], str] = {}
 
         for group in self._parameters:
             for eid in group.element_ids:
@@ -369,10 +417,26 @@ class EpanetForwardModel:
                     raise ValueError(
                         f"Parameter '{group.name}' references unknown junction '{eid}'."
                     )
-                if group.kind == ParameterKind.VALVE_SETTING and eid not in valve_set:
-                    raise ValueError(
-                        f"Parameter '{group.name}' references unknown valve '{eid}'."
-                    )
+                if group.kind == ParameterKind.VALVE_SETTING:
+                    if eid not in valve_set:
+                        raise ValueError(
+                            f"Parameter '{group.name}' references unknown valve '{eid}'."
+                        )
+                    vtype = str(getattr(self._base_wn.get_link(eid), "valve_type", "")).upper()
+                    if vtype == "GPV":
+                        raise ValueError(
+                            f"Parameter '{group.name}' references GPV valve '{eid}', which uses "
+                            "a headloss curve instead of a scalar setting."
+                        )
+
+                if group.kind != ParameterKind.DEMAND_MULTIPLIER:
+                    claim_key = (group.kind, eid)
+                    if claim_key in claimed:
+                        raise ValueError(
+                            f"Overlapping {group.kind.value} element '{eid}' shared by "
+                            f"parameters '{claimed[claim_key]}' and '{group.name}'."
+                        )
+                    claimed[claim_key] = group.name
 
         for ch in self._observation_spec.channels:
             if ch.kind in (ObservationKind.PRESSURE, ObservationKind.HEAD):
@@ -426,7 +490,13 @@ class EpanetForwardModel:
                     wn_copy.get_node(jid).emitter_coefficient = val
             elif group.kind == ParameterKind.VALVE_SETTING:
                 for vid in group.element_ids:
-                    wn_copy.get_link(vid).initial_setting = val
+                    link = wn_copy.get_link(vid)
+                    vtype = str(getattr(link, "valve_type", "")).upper()
+                    if vtype in ("FCV", "TCV", "PBV") and val < 0.0:
+                        raise SimulationError(
+                            f"Valve setting for {vtype} '{vid}' must be >= 0, got {val}."
+                        )
+                    link.initial_setting = val
 
         for jid, factor in demand_factors.items():
             node = wn_copy.get_node(jid)
@@ -434,8 +504,28 @@ class EpanetForwardModel:
             for ts, base_v in zip(node.demand_timeseries_list, base_vals, strict=True):
                 ts.base_value = base_v * factor
 
+    def _check_convergence_warnings(self, sim: Any, rpt_path: Path) -> None:
+        if not self._convergence_error:
+            return
+        en_data = getattr(sim, "enData", None)
+        if en_data is not None:
+            if bool(getattr(en_data, "Errflag", False)):
+                raise SimulationError(
+                    f"EPANET reported a fatal hydraulic error: {getattr(en_data, 'errcodelist', [])}"
+                )
+            for msg in getattr(en_data, "errcodelist", ()) or ():
+                low = str(msg).lower()
+                if any(tok in low for tok in _CONVERGENCE_FAILURE_TOKENS):
+                    raise SimulationError(f"EPANET hydraulic convergence failure: {msg}")
+        if rpt_path.is_file():
+            rpt_text = rpt_path.read_text(encoding="utf-8", errors="ignore")
+            if "system unbalanced" in rpt_text.lower():
+                raise SimulationError(
+                    "EPANET report indicates hydraulically unbalanced / non-converged solution."
+                )
+
     def evaluate(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Run EPANET 2.2 at ``theta`` and return the aligned observation vector."""
+        """Run EPANET at ``theta`` and return the aligned observation vector."""
         import wntr
 
         arr = np.asarray(theta, dtype=np.float64)
@@ -449,15 +539,29 @@ class EpanetForwardModel:
         wn_copy = copy.deepcopy(self._base_wn)
         self._apply_parameters(wn_copy, arr)
 
+        # Preserve exact SI head units (meters) when emitter_exponent != 0.5 to
+        # avoid WNTR's hardcoded sqrt(psi/m) GPM emitter unit conversion bias.
+        emitter_exp = float(wn_copy.options.hydraulic.emitter_exponent)
+        if not math.isclose(emitter_exp, 0.5, rel_tol=0.0, abs_tol=1e-12):
+            wn_copy.options.hydraulic.inpfile_units = "LPS"
+
         try:
             with tempfile.TemporaryDirectory(prefix="epanet_ident_") as tmpdir:
                 prefix = os.path.join(tmpdir, "run")
-                sim = wntr.sim.EpanetSimulator(wn_copy)
-                results = sim.run_sim(
-                    file_prefix=prefix,
-                    version=self._epanet_version,
-                    convergence_error=self._convergence_error,
-                )
+                rpt_path = Path(prefix + ".rpt")
+                with _EPANET_LOCK:
+                    prev_cwd = os.getcwd()
+                    try:
+                        os.chdir(tmpdir)
+                        sim = wntr.sim.EpanetSimulator(wn_copy)
+                        results = sim.run_sim(
+                            file_prefix=prefix,
+                            version=self._epanet_version,
+                            convergence_error=self._convergence_error,
+                        )
+                        self._check_convergence_warnings(sim, rpt_path)
+                    finally:
+                        os.chdir(prev_cwd)
         except SimulationError:
             raise
         except Exception as exc:

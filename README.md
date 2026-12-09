@@ -14,16 +14,16 @@ Hydraulic models are routinely calibrated with far more free parameters (pipe ro
 
 1. **Bound-Safe Hydraulic Sensitivity Jacobians (`epanet_ident.sensitivity`)**
    - Central and forward finite-difference Jacobians ($\partial p / \partial \theta$, $\partial h / \partial \theta$, $\partial q / \partial \theta$) over individual or grouped parameters (`roughness`, `demand_multiplier`, `emitter_coeff`, `valve_setting`).
-   - Automatic one-sided fallback at physical bounds (e.g., zero-nominal leak emitters with lower bound `0.0`), thread-parallel EPANET 2.2 execution in isolated temporary directories, and `raw`, `semi_relative`, and `relative` scaling.
+   - Automatic one-sided fallback at physical bounds (e.g., zero-nominal leak emitters with lower bound `0.0`), scale-aware step floor (`abs_step=1e-12` for smooth Darcy–Weisbach PVC pipes), process-parallel EPANET 2.2 execution in isolated temporary directories (safe even from read-only working directories), and `raw`, `semi_relative`, and `relative` scaling.
 
 2. **Practical Parameter Identifiability Diagnostics (`epanet_ident.identifiability`)**
-   - Noise-weighted Fisher Information Matrix $F = \tilde{J}^T \tilde{J}$, SVD spectrum, condition number, numerical rank, and nullspace-aware Cramér–Rao lower bounds on parameter standard errors.
+   - Noise-weighted Fisher Information Matrix $F = \tilde{J}^T \tilde{J}$ paired with direct SVD computation of singular values, condition number, numerical rank, and nullspace-aware Cramér–Rao lower bounds (avoiding condition-number squaring in $\tilde{J}^T \tilde{J}$).
    - Brun et al. (2001, 2002) sensitivity importance $\delta^{\mathrm{msqr}}_j$ and collinearity index $\gamma_K = 1 / \sigma_{\min}(\hat{J}_K)$ for all pairs and subsets.
    - Automatic largest-identifiable-subset search (exact exhaustive search for $p \le 12$, greedy + 1-swap for $p > 12$) with plain-language confounding diagnoses.
 
 3. **Optimal Calibration Sensor Placement (`epanet_ident.sensors`)**
-   - Precomputes per-sensor Fisher information blocks $F_s = \tilde{J}_s^T \tilde{J}_s$ grouping all EPS timesteps of each physical sensor (`pressure:J4`, `flow:P1`).
-   - Greedy **D-optimal** ($\log\det(F + \lambda I)$, monotone submodular), **A-optimal** ($-\mathrm{tr}((F + \lambda I)^{-1})$), and **E-optimal** ($\lambda_{\min}(F)$) placement with existing sensors, candidate pools, optional deployment costs, and diminishing-returns trajectories.
+   - Precomputes thin-QR upper-triangular factors $R_s = \mathrm{qr}(\tilde{J}_s, \mathrm{mode}=\text{"r"})$ grouping all EPS timesteps of each physical sensor (`pressure:J4`, `flow:P1`) without forming squared normal matrices.
+   - Greedy **D-optimal** ($\log\det(F + \lambda I)$, monotone submodular with Khuller et al. 1999 cost safeguard), **A-optimal** ($-\mathrm{tr}((F + \lambda I)^{-1})$), and **E-optimal** ($\lambda_{\min}(F)$) placement with existing sensors, candidate pools, dead-sensor skipping, optional deployment costs, and diminishing-returns trajectories.
 
 4. **Calibrated Uncertainty Bands & Anomaly Detection (`epanet_ident.uncertainty`)**
    - Linearized FOSM propagation ($J \Sigma_\theta J^T$), seeded nonlinear Monte Carlo EPANET ensembles (`normal`, `lognormal`, `uniform` priors with honest failed-run reporting), and distribution-free **split-conformal** and **locally-scaled (studentized) conformal** prediction bands (Lei et al., 2018).
@@ -43,12 +43,12 @@ Let $y = f(\theta) + \varepsilon \in \mathbb{R}^m$ be the extended-period EPANET
 - **Brun collinearity index** for parameter subset $K \subseteq \{1,\dots,p\}$:
   $$\hat{J}_{:,j} = \frac{\tilde{J}_{:,j}}{\|\tilde{J}_{:,j}\|_2}, \qquad \gamma_K = \frac{1}{\sigma_{\min}(\hat{J}_K)}$$
   where $\gamma_K = 1$ denotes mutually orthogonal parameter effects and $\gamma_K > 15$ (typical threshold $10\text{–}20$) flags practical confounding.
-- **Calibration sensor placement:** Each physical sensor $s$ contributes an additive positive semi-definite block $F_s = \tilde{J}_s^T \tilde{J}_s$ across all its EPS timesteps, so $F(S) = F(S_{\text{existing}}) + \sum_{s \in S} F_s$ is evaluated in $O(p^3)$ linear algebra without extra EPANET runs:
-  - D-optimality: $\max_S \log\det(F(S) + \lambda I)$
-  - A-optimality: $\max_S -\mathrm{tr}\!\left((F(S) + \lambda I)^{-1}\right)$
-  - E-optimality: $\max_S \lambda_{\min}(F(S))$
+- **Calibration sensor placement:** Each physical sensor $s$ is compressed via thin QR to $R_s = \mathrm{qr}(\tilde{J}_s) \in \mathbb{R}^{r_s \times p}$ ($r_s = \min(m_s, p)$) across all its EPS timesteps; candidate additions stack $[R_{\text{curr}}; R_s]$ and evaluate singular values directly in $O(p^3)$ linear algebra without extra EPANET runs or condition-number squaring:
+  - D-optimality: $\max_S \sum_j \log(\sigma_j^2 + \lambda)$
+  - A-optimality: $\max_S -\sum_j (\sigma_j^2 + \lambda)^{-1}$
+  - E-optimality: $\max_S \sigma_{\min}^2$ (with rank-building D-optimal tie-breaking)
 - **Split & locally-scaled conformal prediction** (Lei et al., 2018):
-  Given calibration residuals $r_i = |y_i - \hat{y}_i|$ and optional local uncertainty scale $\hat{\sigma}_i > 0$, nonconformity scores are $s_i = r_i$ (split) or $s_i = r_i / \max(\hat{\sigma}_i, \epsilon)$ (locally scaled). Taking the exact finite-sample order statistic at rank $k = \lceil (n_{\mathrm{cal}} + 1)(1 - \alpha) \rceil$ yields $\hat{q}_{1-\alpha} = s_{(k)}$ and adaptive bands $\hat{y} \pm \hat{q}_{1-\alpha} \hat{\sigma}$ satisfying $\mathbb{P}(Y_{\mathrm{new}} \in [\hat{l}, \hat{u}]) \ge 1 - \alpha$ under exchangeability. Intervals are scored with the proper Winkler (1972) score:
+  Given calibration residuals $r_i = |y_i - \hat{y}_i|$ and optional local uncertainty scale $\hat{\sigma}_i > 0$ (e.g., $\sqrt{\sigma_{\text{ens}, i}^2 + \sigma_{\text{obs}, i}^2}$), nonconformity scores are $s_i = r_i$ (split) or $s_i = r_i / \max(\hat{\sigma}_i, \epsilon)$ (locally scaled). Taking the exact finite-sample order statistic at rank $k = \lceil (n_{\mathrm{cal}} + 1)(1 - \alpha) \rceil$ yields $\hat{q}_{1-\alpha} = s_{(k)}$ and adaptive bands $\hat{y} \pm \hat{q}_{1-\alpha} \hat{\sigma}$ satisfying $\mathbb{P}(Y_{\mathrm{new}} \in [\hat{l}, \hat{u}]) \ge 1 - \alpha$ under exchangeability. *Note on hydraulic dependence:* because sensors/hours within a single hydraulic episode share common demand and roughness errors, treat independent episodes/days (at least $\lceil 1/\alpha \rceil - 1$ calibration episodes, e.g. $\ge 10$ at $\alpha = 0.10$) as the exchangeable unit when invoking the strict finite-sample guarantee. Intervals are scored with the proper Winkler (1972) score:
   $$W_\alpha(l, u; y) = (u - l) + \frac{2}{\alpha}(l - y)_+ + \frac{2}{\alpha}(y - u)_+$$
 
 ---
@@ -152,7 +152,7 @@ On the built-in 2-loop, 12-junction, 1-reservoir, 1-tank, 16-pipe 24-hour EPS ne
   - Step 1 (`flow:P1`): $\log\det(F + \lambda I)$ gains `+11.10`, Brun $\gamma$ drops `72.59 -> 10.02`, max CR std drops `0.261 -> 0.037`.
   - Step 2 (`pressure:J3`): gain `+3.51`, $\gamma \to 9.17$, max CR std `-> 0.017`.
   - Step 3 (`pressure:J9`): gain `+2.38`, $\gamma \to 7.11$, condition number `232.22 -> 12.63`, max CR std `-> 0.009`. **All 5/5 parameters become practically identifiable.**
-- **Locally-scaled conformal 90% bands:** **93.6%** empirical coverage on 312 held-out noisy observations (Winkler score `3.91`, max normalized residual `0.31`). Closing interior pipe `P4` collapses coverage to **23.1%** (`40/52` channels flagged out-of-band, Winkler score `45.72`, max normalized residual `5.70`).
+- **Locally-scaled conformal 90% bands (12 calibration / 12 held-out episodes):** **83.7%** empirical coverage across 624 held-out noisy observations (mean width `3.04`, Winkler score `6.22`, max normalized residual `1.26`). Closing interior pipe `P4` collapses coverage to **26.9%** (`38/52` channels flagged out-of-band, Winkler score `47.44`, max normalized residual `6.53`).
 
 ---
 
