@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "epanet-ident: Practical Parameter Identifiability, Optimal Calibration Sensor Placement, and Conformal Uncertainty Quantification for EPANET/WNTR Models"
+message: "If you use this software in academic or engineering work, please cite it using the metadata below."
+type: software
+version: "0.1.0"
+date-released: "2026-12-09"
+license: MIT
+repository-code: "https://github.com/ardilbarann/epanet-ident"
+url: "https://github.com/ardilbarann/epanet-ident"
+authors:
+  - family-names: "Baran"
+    given-names: "Ardıl"
+    affiliation: "Istanbul Technical University (ITU)"
+keywords:
+  - epanet
+  - wntr
+  - water-distribution-networks
+  - hydraulics
+  - parameter-identifiability
+  - fisher-information
+  - optimal-experimental-design
+  - sensor-placement
+  - conformal-prediction
+  - uncertainty-quantification
+  - inverse-problems

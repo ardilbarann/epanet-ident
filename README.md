@@ -154,6 +154,35 @@ On the built-in 2-loop, 12-junction, 1-reservoir, 1-tank, 16-pipe 24-hour EPS ne
   - Step 3 (`pressure:J9`): gain `+2.38`, $\gamma \to 7.11$, condition number `232.22 -> 12.63`, max CR std `-> 0.009`. **All 5/5 parameters become practically identifiable.**
 - **Locally-scaled conformal 90% bands (12 calibration / 12 held-out episodes):** **83.7%** empirical coverage across 624 held-out noisy observations (mean width `3.04`, Winkler score `6.22`, max normalized residual `1.26`). Closing interior pipe `P4` collapses coverage to **26.9%** (`38/52` channels flagged out-of-band, Winkler score `47.44`, max normalized residual `6.53`).
 
+### Reproducible Publication Benchmark (`examples/benchmark_study.py`)
+
+Run the full 20-trial nonlinear calibration recovery & conformal UQ benchmark offline:
+
+```bash
+python examples/benchmark_study.py --mode synthetic --out-json bench.json --out-md bench.md
+```
+
+Measured 20-trial parameter recovery (`scipy.optimize.least_squares`, `seed=42`, $\pm 15\%$ ground-truth shifts, 5 parameters):
+
+| Monitoring Design | Brun $\gamma$ | Mean Rel RMSE | Median Rel RMSE | P90 Rel RMSE | Max Rel RMSE |
+|---|---:|---:|---:|---:|---:|
+| Baseline 1 sensor (`pressure:J12`) | 64.43 | 15.15% | 14.62% | 23.26% | 26.12% |
+| +3 Random sensors (per trial) | 30.71 (median) | 2.90% | 2.48% | 4.19% | 10.64% |
+| +3 D-Optimal (`epanet-ident`) | 7.97 | 0.89% | 0.77% | 1.44% | 2.37% |
+| +3 A-Optimal (`epanet-ident`) | 5.48 | 0.67% | 0.64% | 1.09% | 1.50% |
+
+To run against the real-world **L-Town / BattLeDIM** benchmark (CC BY 4.0, download externally from Zenodo DOI `10.5281/zenodo.4017659`):
+
+```bash
+python examples/benchmark_study.py --mode ltown --ltown-dir /path/to/battledim --budget 6
+```
+
+---
+
+## Citation & Paper
+
+A JOSS manuscript draft is available at [`paper/paper.md`](paper/paper.md) (with BibTeX in [`paper/paper.bib`](paper/paper.bib)), and machine-readable citation metadata is provided in [`CITATION.cff`](CITATION.cff).
+
 ---
 
 ## Ecosystem Positioning
