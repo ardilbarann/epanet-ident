@@ -1,0 +1,122 @@
+"""epanet-ident: Identifiability, optimal sensor placement, and conformal UQ for EPANET/WNTR."""
+
+from __future__ import annotations
+
+from epanet_ident.identifiability import (
+    IdentifiabilityReport,
+    IdentifiableSubset,
+    PairwiseCollinearity,
+    ParameterDiagnostic,
+    analyze_identifiability,
+    collinearity_index,
+    compute_fim,
+)
+from epanet_ident.parameters import (
+    DEFAULT_PARAMETER_UNITS,
+    ParameterGroup,
+    ParameterKind,
+    demand_groups_by_zones,
+    per_element_groups,
+    resolve_nominal_value,
+    resolve_nominal_vector,
+    roughness_groups_by_diameter,
+    roughness_unit_for_model,
+    uniform_demand_group,
+)
+from epanet_ident.sensitivity import (
+    DifferenceScheme,
+    ScalingMode,
+    SensitivityResult,
+    compute_jacobian,
+)
+from epanet_ident.sensors import (
+    OptimalityCriterion,
+    PlacementStep,
+    SensorInfo,
+    SensorPlacementResult,
+    optimize_sensor_placement,
+)
+from epanet_ident.simulator import (
+    OBSERVATION_UNITS,
+    CallableForwardModel,
+    EpanetForwardModel,
+    ForwardModel,
+    ObservationChannel,
+    ObservationKind,
+    ObservationSpec,
+    SimulationError,
+)
+from epanet_ident.synthetic import (
+    build_confounded_zone_network,
+    build_looped_benchmark_network,
+    default_benchmark_parameters,
+    default_benchmark_timesteps,
+    write_benchmark_inp,
+)
+from epanet_ident.uncertainty import (
+    ConformalCalibration,
+    CoverageReport,
+    EnsembleUQResult,
+    LinearizedUQResult,
+    PriorDistribution,
+    PriorSpec,
+    calibrate_conformal,
+    evaluate_coverage,
+    propagate_linearized,
+    propagate_monte_carlo,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "DEFAULT_PARAMETER_UNITS",
+    "OBSERVATION_UNITS",
+    "CallableForwardModel",
+    "ConformalCalibration",
+    "CoverageReport",
+    "DifferenceScheme",
+    "EnsembleUQResult",
+    "EpanetForwardModel",
+    "ForwardModel",
+    "IdentifiabilityReport",
+    "IdentifiableSubset",
+    "LinearizedUQResult",
+    "ObservationChannel",
+    "ObservationKind",
+    "ObservationSpec",
+    "OptimalityCriterion",
+    "PairwiseCollinearity",
+    "ParameterDiagnostic",
+    "ParameterGroup",
+    "ParameterKind",
+    "PlacementStep",
+    "PriorDistribution",
+    "PriorSpec",
+    "ScalingMode",
+    "SensitivityResult",
+    "SensorInfo",
+    "SensorPlacementResult",
+    "SimulationError",
+    "analyze_identifiability",
+    "build_confounded_zone_network",
+    "build_looped_benchmark_network",
+    "calibrate_conformal",
+    "collinearity_index",
+    "compute_fim",
+    "compute_jacobian",
+    "default_benchmark_parameters",
+    "default_benchmark_timesteps",
+    "demand_groups_by_zones",
+    "evaluate_coverage",
+    "optimize_sensor_placement",
+    "per_element_groups",
+    "propagate_linearized",
+    "propagate_monte_carlo",
+    "resolve_nominal_value",
+    "resolve_nominal_vector",
+    "roughness_groups_by_diameter",
+    "roughness_unit_for_model",
+    "uniform_demand_group",
+    "write_benchmark_inp",
+]
