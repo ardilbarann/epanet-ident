@@ -183,11 +183,13 @@ Measured 20-trial parameter recovery (`scipy.optimize.least_squares`, `seed=42`,
 | +3 D-Optimal (`epanet-ident`) | 7.97 | 0.89% | 0.77% | 1.44% | 2.37% |
 | +3 A-Optimal (`epanet-ident`) | 5.48 | 0.67% | 0.64% | 1.09% | 1.50% |
 
-To run against the real-world **L-Town / BattLeDIM** benchmark (CC BY 4.0, download externally from Zenodo DOI `10.5281/zenodo.4017659`):
+To run against the real-world **L-Town / BattLeDIM** benchmark (782 junctions, 905 pipes, 33 SCADA pressure + 3 flow sensors; CC BY 4.0, Zenodo DOI `10.5281/zenodo.4017659`):
 
 ```bash
 python examples/benchmark_study.py --mode ltown --ltown-dir /path/to/battledim --budget 6
 ```
+
+Measured on real L-Town SCADA (`L-TOWN.inp` + 2018/2019 SCADA): full 36-sensor Brun $\gamma = 4.67$ exposes the `210–275 mm` trunk roughness cohort as practically unidentifiable (`224.7%` Cramér–Rao SE) while resolving `0–110 mm` (`6.4%`), `110–210 mm` (`2.4%`), and global demand (`1.1%`); selecting just **6 D-optimal sensors** reduces $\gamma$ from `235.5` (1 sensor) to **`3.33`**, and 2018→2019 locally-scaled conformal bands flag `1,398 / 10,368` out-of-band observations (`86.5%` empirical coverage under 2019 leaks). Publication figures are reproduced via `examples/generate_paper_figures.py`.
 
 ---
 

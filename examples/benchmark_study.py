@@ -487,7 +487,8 @@ def run_ltown_benchmark(
 
     diameters = [float(wn.get_link(pid).diameter) for pid in wn.pipe_name_list]
     if len(set(round(d * 1000) for d in diameters)) > 6:
-        bins = (0.0, 0.11, 0.21, 0.31, max(diameters) + 0.05)
+        max_d = max(diameters)
+        bins = tuple([0.0, *(e for e in (0.11, 0.21, 0.31) if e < max_d), max_d + 0.05])
         r_groups = roughness_groups_by_diameter(wn, diameter_bins=bins)
     else:
         r_groups = roughness_groups_by_diameter(wn)
