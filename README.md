@@ -1,5 +1,11 @@
 # `epanet-ident`
 
+[![CI](https://github.com/ardilbarann/epanet-ident/actions/workflows/ci.yml/badge.svg)](https://github.com/ardilbarann/epanet-ident/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/epanet-ident.svg)](https://pypi.org/project/epanet-ident/)
+[![Python versions](https://img.shields.io/pypi/pyversions/epanet-ident.svg)](https://pypi.org/project/epanet-ident/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/ardilbarann/epanet-ident/blob/main/LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25108708.svg)](https://doi.org/10.5281/zenodo.25108708)
+
 **What do your sensors actually tell you about your EPANET hydraulic model?**
 
 `epanet-ident` is an open-source, EPANET 2.2 / WNTR-native Python library and CLI for **practical parameter identifiability**, **optimal calibration sensor placement**, and **conformal uncertainty quantification** in water distribution networks.
@@ -18,7 +24,7 @@ Hydraulic models are routinely calibrated with far more free parameters (pipe ro
 
 2. **Practical Parameter Identifiability Diagnostics (`epanet_ident.identifiability`)**
    - Noise-weighted Fisher Information Matrix $F = \tilde{J}^T \tilde{J}$ paired with direct SVD computation of singular values, condition number, numerical rank, and nullspace-aware Cramér–Rao lower bounds (avoiding condition-number squaring in $\tilde{J}^T \tilde{J}$).
-   - Brun et al. (2001, 2002) sensitivity importance $\delta^{\mathrm{msqr}}_j$ and collinearity index $\gamma_K = 1 / \sigma_{\min}(\hat{J}_K)$ for all pairs and subsets.
+   - Brun et al. (2001, 2002) sensitivity importance (δ<sub>j</sub><sup>msqr</sup>) and collinearity index (γ<sub>K</sub> = 1 / σ<sub>min</sub>(Ĵ<sub>K</sub>)) for all pairs and subsets.
    - Automatic largest-identifiable-subset search (exact exhaustive search for $p \le 12$, greedy + 1-swap for $p > 12$) with plain-language confounding diagnoses.
 
 3. **Optimal Calibration Sensor Placement (`epanet_ident.sensors`)**
@@ -72,6 +78,12 @@ Let $y = f(\theta) + \varepsilon \in \mathbb{R}^m$ be the extended-period EPANET
 ## Installation
 
 Requires Python 3.12+.
+
+```bash
+pip install epanet-ident
+```
+
+For local development and running the test suite:
 
 ```bash
 pip install -e ".[dev]"
@@ -181,7 +193,7 @@ python examples/benchmark_study.py --mode ltown --ltown-dir /path/to/battledim -
 
 ## Citation & Paper
 
-A JOSS manuscript draft is available at [`paper/paper.md`](paper/paper.md) (with BibTeX in [`paper/paper.bib`](paper/paper.bib)), and machine-readable citation metadata is provided in [`CITATION.cff`](CITATION.cff).
+If you use `epanet-ident` in research or engineering work, please cite it via Zenodo DOI [10.5281/zenodo.25108708](https://doi.org/10.5281/zenodo.25108708) or [`CITATION.cff`](CITATION.cff) (GitHub's "Cite this repository" panel). A JOSS manuscript draft is available at [`paper/paper.md`](paper/paper.md) (with BibTeX in [`paper/paper.bib`](paper/paper.bib)).
 
 ---
 

@@ -4,6 +4,7 @@ message: "If you use this software in academic or engineering work, please cite 
 type: software
 version: "0.1.0"
 date-released: "2026-12-09"
+doi: "10.5281/zenodo.25108708"
 license: MIT
 repository-code: "https://github.com/ardilbarann/epanet-ident"
 url: "https://github.com/ardilbarann/epanet-ident"
