@@ -524,8 +524,10 @@ class EpanetForwardModel:
                     "EPANET report indicates hydraulically unbalanced / non-converged solution."
                 )
 
-    def evaluate(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Run EPANET at ``theta`` and return the aligned observation vector."""
+    def simulate_full(
+        self, theta: NDArray[np.float64]
+    ) -> tuple[Any, Any, NDArray[np.float64]]:
+        """Run EPANET at ``theta`` and return ``(wn_copy, results, observation_vector)``."""
         import wntr
 
         arr = np.asarray(theta, dtype=np.float64)
@@ -593,4 +595,9 @@ class EpanetForwardModel:
                 )
             values[idx] = val
 
+        return wn_copy, results, values
+
+    def evaluate(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Run EPANET at ``theta`` and return the aligned observation vector."""
+        _, _, values = self.simulate_full(theta)
         return values

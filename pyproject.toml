@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "epanet-ident"
-version = "0.1.1"
+version = "0.2.0"
 description = "Sensitivity, practical parameter identifiability, optimal calibration sensor placement, and conformal uncertainty quantification for EPANET/WNTR water distribution models."
 readme = "README.md"
 license = { text = "MIT" }

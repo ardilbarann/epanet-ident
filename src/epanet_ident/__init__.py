@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from epanet_ident.analytic import compute_analytic_jacobian
 from epanet_ident.identifiability import (
     IdentifiabilityReport,
     IdentifiableSubset,
@@ -68,7 +69,7 @@ from epanet_ident.uncertainty import (
     propagate_monte_carlo,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -106,6 +107,7 @@ __all__ = [
     "build_looped_benchmark_network",
     "calibrate_conformal",
     "collinearity_index",
+    "compute_analytic_jacobian",
     "compute_fim",
     "compute_jacobian",
     "default_benchmark_parameters",

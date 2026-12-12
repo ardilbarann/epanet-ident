@@ -210,6 +210,7 @@ def compute_jacobian(
     model: ForwardModel,
     theta0: Sequence[float] | NDArray[np.float64] | None = None,
     *,
+    method: Literal["finite_difference", "analytic"] = "finite_difference",
     scheme: DifferenceScheme | str = DifferenceScheme.CENTRAL,
     scaling: ScalingMode | str = ScalingMode.SEMI_RELATIVE,
     rel_step: float = 1e-3,
@@ -247,6 +248,27 @@ def compute_jacobian(
         :class:`SensitivityResult` containing raw, scaled, noise-whitened, and
         column-normalized Jacobians along with evaluation metadata.
     """
+    if method == "analytic":
+        from epanet_ident.analytic import compute_analytic_jacobian
+        from epanet_ident.simulator import EpanetForwardModel
+
+        if not isinstance(model, EpanetForwardModel):
+            raise TypeError(
+                "method='analytic' requires an EpanetForwardModel instance; "
+                f"got {type(model).__name__}."
+            )
+        theta_arr = None if theta0 is None else np.asarray(theta0, dtype=np.float64)
+        return compute_analytic_jacobian(
+            model,
+            theta0=theta_arr,
+            scaling=scaling,
+            output_floor=output_floor,
+        )
+    if method != "finite_difference":
+        raise ValueError(
+            f"Unsupported method '{method}'; expected 'finite_difference' or 'analytic'."
+        )
+
     scheme_enum = DifferenceScheme(scheme)
     scaling_enum = ScalingMode(scaling)
 

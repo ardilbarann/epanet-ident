@@ -18,8 +18,9 @@ Hydraulic models are routinely calibrated with far more free parameters (pipe ro
 
 ## Core Capabilities
 
-1. **Bound-Safe Hydraulic Sensitivity Jacobians (`epanet_ident.sensitivity`)**
-   - Central and forward finite-difference Jacobians ($\partial p / \partial \theta$, $\partial h / \partial \theta$, $\partial q / \partial \theta$) over individual or grouped parameters (`roughness`, `demand_multiplier`, `emitter_coeff`, `valve_setting`).
+1. **Bound-Safe & Analytic GGA Hydraulic Sensitivity Jacobians (`epanet_ident.sensitivity`, `epanet_ident.analytic`)**
+   - Central/forward finite-difference Jacobians **and** 1-run **Hybrid Analytic GGA Jacobians** (`method="analytic"`, via sparse Implicit Function Theorem over EPANET 2.2) for ($\partial p / \partial \theta$, $\partial h / \partial \theta$, $\partial q / \partial \theta$) over individual or grouped parameters (`roughness` H-W/D-W, `demand_multiplier`, `emitter_coeff`, `valve_setting` PRV/PSV/PBV/FCV/TCV, plus pumps and Euler-integrated EPS tanks).
+   - **680× speedup on large parameter sets:** computes the full 905-pipe individual roughness Jacobian on real 782-junction L-Town in **0.80 s** (1 EPANET run) vs ~543 s for central finite differences (1,811 runs), while eliminating EPANET `.inp` float-truncation noise on small leak emitters.
    - Automatic one-sided fallback at physical bounds (e.g., zero-nominal leak emitters with lower bound `0.0`), scale-aware step floor (`abs_step=1e-12` for smooth Darcy–Weisbach PVC pipes), process-parallel EPANET 2.2 execution in isolated temporary directories (safe even from read-only working directories), and `raw`, `semi_relative`, and `relative` scaling.
 
 2. **Practical Parameter Identifiability Diagnostics (`epanet_ident.identifiability`)**
