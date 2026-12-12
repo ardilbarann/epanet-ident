@@ -553,8 +553,14 @@ class EpanetForwardModel:
                 rpt_path = Path(prefix + ".rpt")
                 with _EPANET_LOCK:
                     prev_cwd = os.getcwd()
+                    prev_temp_env = {k: os.environ.get(k) for k in ("TMP", "TEMP", "TMPDIR")}
                     try:
                         os.chdir(tmpdir)
+                        # Isolate per-run temp directory on Windows/POSIX so concurrent
+                        # ProcessPoolExecutor workers never collide on libepanet2 scratch files.
+                        os.environ["TMP"] = tmpdir
+                        os.environ["TEMP"] = tmpdir
+                        os.environ["TMPDIR"] = tmpdir
                         sim = wntr.sim.EpanetSimulator(wn_copy)
                         results = sim.run_sim(
                             file_prefix=prefix,
@@ -564,6 +570,11 @@ class EpanetForwardModel:
                         self._check_convergence_warnings(sim, rpt_path)
                     finally:
                         os.chdir(prev_cwd)
+                        for k, old_v in prev_temp_env.items():
+                            if old_v is None:
+                                os.environ.pop(k, None)
+                            else:
+                                os.environ[k] = old_v
         except SimulationError:
             raise
         except Exception as exc:
