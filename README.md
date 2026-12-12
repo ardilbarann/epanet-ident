@@ -28,34 +28,34 @@ Hydraulic models are routinely calibrated with far more free parameters (pipe ro
    - Automatic largest-identifiable-subset search (exact exhaustive search for $p \le 12$, greedy + 1-swap for $p > 12$) with plain-language confounding diagnoses.
 
 3. **Optimal Calibration Sensor Placement (`epanet_ident.sensors`)**
-   - Precomputes thin-QR upper-triangular factors $R_s = \mathrm{qr}(\tilde{J}_s, \mathrm{mode}=\text{"r"})$ grouping all EPS timesteps of each physical sensor (`pressure:J4`, `flow:P1`) without forming squared normal matrices.
-   - Greedy **D-optimal** ($\log\det(F + \lambda I)$, monotone submodular with Khuller et al. 1999 cost safeguard), **A-optimal** ($-\mathrm{tr}((F + \lambda I)^{-1})$), and **E-optimal** ($\lambda_{\min}(F)$) placement with existing sensors, candidate pools, dead-sensor skipping, optional deployment costs, and diminishing-returns trajectories.
+   - Precomputes thin-QR upper-triangular factors R<sub>s</sub> = qr(J̃<sub>s</sub>, mode="r") grouping all EPS timesteps of each physical sensor (`pressure:J4`, `flow:P1`) without forming squared normal matrices.
+   - Greedy **D-optimal** (log det(F + λI), monotone submodular with Khuller et al. 1999 cost safeguard), **A-optimal** (−tr((F + λI)<sup>−1</sup>)), and **E-optimal** (λ<sub>min</sub>(F)) placement with existing sensors, candidate pools, dead-sensor skipping, optional deployment costs, and diminishing-returns trajectories.
 
 4. **Calibrated Uncertainty Bands & Anomaly Detection (`epanet_ident.uncertainty`)**
-   - Linearized FOSM propagation ($J \Sigma_\theta J^T$), seeded nonlinear Monte Carlo EPANET ensembles (`normal`, `lognormal`, `uniform` priors with honest failed-run reporting), and distribution-free **split-conformal** and **locally-scaled (studentized) conformal** prediction bands (Lei et al., 2018).
+   - Linearized FOSM propagation (J Σ<sub>θ</sub> J<sup>T</sup>), seeded nonlinear Monte Carlo EPANET ensembles (`normal`, `lognormal`, `uniform` priors with honest failed-run reporting), and distribution-free **split-conformal** and **locally-scaled (studentized) conformal** prediction bands (Lei et al., 2018).
    - Empirical coverage, interval width, Winkler (1972) interval score, and out-of-band hydraulic anomaly flagging.
 
 ---
 
 ## Mathematical Formulation
 
-Let $y = f(\theta) + \varepsilon \in \mathbb{R}^m$ be the extended-period EPANET observation vector across sensors and timesteps with independent measurement noise $\varepsilon \sim \mathcal{N}(0, \Sigma_y)$, $\Sigma_y = \mathrm{diag}(\sigma_1^2, \dots, \sigma_m^2)$, and parameter vector $\theta \in \mathbb{R}^p$ with positive characteristic scales $s_1, \dots, s_p > 0$ (defaulting to $|\theta_{0,j}|$, or an explicit positive `scale` for zero-nominal parameters such as leak emitters).
+Let y = f(θ) + ε ∈ ℝ<sup>m</sup> be the extended-period EPANET observation vector across sensors and timesteps with independent measurement noise ε ~ 𝒩(0, Σ<sub>y</sub>), Σ<sub>y</sub> = diag(σ<sub>1</sub><sup>2</sup>, …, σ<sub>m</sub><sup>2</sup>), and parameter vector θ ∈ ℝ<sup>p</sup> with positive characteristic scales s<sub>1</sub>, …, s<sub>p</sub> > 0 (defaulting to |θ<sub>0,j</sub>|, or an explicit positive `scale` for zero-nominal parameters such as leak emitters).
 
 - **Noise-whitened (dimensionless) sensitivity Jacobian** (Brun et al., 2001 Eq. 3):
-  $$\tilde{J}_{ij} = \frac{s_j}{\sigma_i} \frac{\partial y_i}{\partial \theta_j}, \qquad \delta^{\mathrm{msqr}}_j = \sqrt{\frac{1}{m}\sum_{i=1}^m \tilde{J}_{ij}^2}$$
+  - J̃<sub>ij</sub> = (s<sub>j</sub> / σ<sub>i</sub>) · (∂y<sub>i</sub> / ∂θ<sub>j</sub>), &nbsp;&nbsp; δ<sub>j</sub><sup>msqr</sup> = √[(1 / m) ∑<sub>i=1..m</sub> J̃<sub>ij</sub><sup>2</sup>]
 - **Noise-weighted Fisher Information Matrix (FIM) & Cramér–Rao bound:**
-  $$F = \tilde{J}^T \tilde{J} \in \mathbb{R}^{p \times p}, \qquad \mathrm{SE}_{\mathrm{CR}}(\hat{\theta}_j) = s_j \sqrt{(F^{-1})_{jj}}$$
-  Parameters with non-negligible projection onto the nullspace of $F$ receive $\mathrm{SE}_{\mathrm{CR}} = \infty$ rather than an artificial pseudoinverse estimate.
-- **Brun collinearity index** for parameter subset $K \subseteq \{1,\dots,p\}$:
-  $$\hat{J}_{:,j} = \frac{\tilde{J}_{:,j}}{\|\tilde{J}_{:,j}\|_2}, \qquad \gamma_K = \frac{1}{\sigma_{\min}(\hat{J}_K)}$$
-  where $\gamma_K = 1$ denotes mutually orthogonal parameter effects and $\gamma_K > 15$ (typical threshold $10\text{–}20$) flags practical confounding.
-- **Calibration sensor placement:** Each physical sensor $s$ is compressed via thin QR to $R_s = \mathrm{qr}(\tilde{J}_s) \in \mathbb{R}^{r_s \times p}$ ($r_s = \min(m_s, p)$) across all its EPS timesteps; candidate additions stack $[R_{\text{curr}}; R_s]$ and evaluate singular values directly in $O(p^3)$ linear algebra without extra EPANET runs or condition-number squaring:
-  - D-optimality: $\max_S \sum_j \log(\sigma_j^2 + \lambda)$
-  - A-optimality: $\max_S -\sum_j (\sigma_j^2 + \lambda)^{-1}$
-  - E-optimality: $\max_S \sigma_{\min}^2$ (with rank-building D-optimal tie-breaking)
+  - F = J̃<sup>T</sup> J̃ ∈ ℝ<sup>p×p</sup>, &nbsp;&nbsp; SE<sub>CR</sub>(θ̂<sub>j</sub>) = s<sub>j</sub> · √[(F<sup>−1</sup>)<sub>jj</sub>]
+  - Parameters with non-negligible projection onto the nullspace of F receive SE<sub>CR</sub> = ∞ rather than an artificial pseudoinverse estimate.
+- **Brun collinearity index** for parameter subset K ⊆ {1, …, p}:
+  - Ĵ<sub>:,j</sub> = J̃<sub>:,j</sub> / ‖J̃<sub>:,j</sub>‖<sub>2</sub>, &nbsp;&nbsp; γ<sub>K</sub> = 1 / σ<sub>min</sub>(Ĵ<sub>K</sub>)
+  - γ<sub>K</sub> = 1 denotes mutually orthogonal parameter effects and γ<sub>K</sub> > 15 (typical threshold 10–20) flags practical confounding.
+- **Calibration sensor placement:** Each physical sensor s is compressed via thin QR to R<sub>s</sub> = qr(J̃<sub>s</sub>) ∈ ℝ<sup>r<sub>s</sub>×p</sup> (r<sub>s</sub> = min(m<sub>s</sub>, p)) across all its EPS timesteps; candidate additions stack [R<sub>curr</sub>; R<sub>s</sub>] and evaluate singular values σ<sub>j</sub> directly in O(p<sup>3</sup>) linear algebra without extra EPANET runs or condition-number squaring:
+  - **D-optimality:** max<sub>S</sub> ∑<sub>j</sub> log(σ<sub>j</sub><sup>2</sup> + λ)
+  - **A-optimality:** max<sub>S</sub> −∑<sub>j</sub> (σ<sub>j</sub><sup>2</sup> + λ)<sup>−1</sup>
+  - **E-optimality:** max<sub>S</sub> σ<sub>min</sub><sup>2</sup> (with rank-building D-optimal tie-breaking)
 - **Split & locally-scaled conformal prediction** (Lei et al., 2018):
-  Given calibration residuals $r_i = |y_i - \hat{y}_i|$ and optional local uncertainty scale $\hat{\sigma}_i > 0$ (e.g., $\sqrt{\sigma_{\text{ens}, i}^2 + \sigma_{\text{obs}, i}^2}$), nonconformity scores are $s_i = r_i$ (split) or $s_i = r_i / \max(\hat{\sigma}_i, \epsilon)$ (locally scaled). Taking the exact finite-sample order statistic at rank $k = \lceil (n_{\mathrm{cal}} + 1)(1 - \alpha) \rceil$ yields $\hat{q}_{1-\alpha} = s_{(k)}$ and adaptive bands $\hat{y} \pm \hat{q}_{1-\alpha} \hat{\sigma}$ satisfying $\mathbb{P}(Y_{\mathrm{new}} \in [\hat{l}, \hat{u}]) \ge 1 - \alpha$ under exchangeability. *Note on hydraulic dependence:* because sensors/hours within a single hydraulic episode share common demand and roughness errors, treat independent episodes/days (at least $\lceil 1/\alpha \rceil - 1$ calibration episodes, e.g. $\ge 10$ at $\alpha = 0.10$) as the exchangeable unit when invoking the strict finite-sample guarantee. Intervals are scored with the proper Winkler (1972) score:
-  $$W_\alpha(l, u; y) = (u - l) + \frac{2}{\alpha}(l - y)_+ + \frac{2}{\alpha}(y - u)_+$$
+  Given calibration residuals r<sub>i</sub> = |y<sub>i</sub> − ŷ<sub>i</sub>| and optional local uncertainty scale σ̂<sub>i</sub> > 0 (e.g., √(σ<sub>ens,i</sub><sup>2</sup> + σ<sub>obs,i</sub><sup>2</sup>)), nonconformity scores are s<sub>i</sub> = r<sub>i</sub> (split) or s<sub>i</sub> = r<sub>i</sub> / max(σ̂<sub>i</sub>, ε) (locally scaled). Taking the exact finite-sample order statistic at rank k = ⌈(n<sub>cal</sub> + 1)(1 − α)⌉ yields q̂<sub>1−α</sub> = s<sub>(k)</sub> and adaptive bands ŷ ± q̂<sub>1−α</sub> σ̂ satisfying P(Y<sub>new</sub> ∈ [l̂, û]) ≥ 1 − α under exchangeability. *Note on hydraulic dependence:* because sensors/hours within a single hydraulic episode share common demand and roughness errors, treat independent episodes/days (at least ⌈1/α⌉ − 1 calibration episodes, e.g. ≥ 10 at α = 0.10) as the exchangeable unit when invoking the strict finite-sample guarantee. Intervals are scored with the proper Winkler (1972) score:
+  - W<sub>α</sub>(l, u; y) = (u − l) + (2 / α)(l − y)<sub>+</sub> + (2 / α)(y − u)<sub>+</sub>
 
 ---
 
